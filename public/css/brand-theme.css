@@ -1,0 +1,26 @@
+/* Tiotik signature: cyan #29c8c1 and red #650019. */
+:root{--tiotik-cyan:#29c8c1;--tiotik-red:#650019;--brand:#650019;--brand-2:#29c8c1;--brand-grad:linear-gradient(115deg,#650019,#430011);--premium-accent:#650019;--premium-cyan:#29c8c1;--fav:#29c8c1}
+.logo-mark .lm-red{stroke:#650019}.logo-mark .lm-red-f{fill:#650019}.logo-mark .lm-cyan{stroke:#29c8c1}.logo-mark .lm-cyan-f{fill:#29c8c1}
+.brand .wordmark,.auth-brand .wordmark{position:relative}
+.brand .wordmark::after,.auth-brand .wordmark::after{content:"";position:absolute;left:1px;right:1px;bottom:-3px;height:2px;border-radius:2px;background:linear-gradient(90deg,#29c8c1 0 48%,#650019 52% 100%)}
+.btn-primary{background:linear-gradient(115deg,#650019,#430011);color:#fff;border:1px solid rgba(101,0,25,.6);box-shadow:-3px 3px 0 rgba(41,200,193,.25),0 5px 18px rgba(101,0,25,.16)}
+.btn-primary:hover{background:linear-gradient(115deg,#540015,#37000d);border-color:#29c8c1}
+.side-nav>a.on,.side-nav>a.active,.side-nav>a[aria-current="page"],.settings-nav button[aria-current="true"]{color:var(--brand-ink,#650019);background:linear-gradient(110deg,rgba(41,200,193,.13),rgba(101,0,25,.08));box-shadow:inset 3px 0 0 #29c8c1}
+.p-tabs a.on,.p-tabs a.active,.p-tabs a[aria-current="page"],.tabs a.on{border-bottom-color:#29c8c1}
+.field input:focus,.field textarea:focus,.field select:focus,.search input:focus{border-color:#29c8c1;box-shadow:0 0 0 3px rgba(41,200,193,.12)}
+:focus-visible{outline-color:#29c8c1}
+.v-progress .v-fill,.premium-track>span{background:linear-gradient(90deg,#29c8c1,#650019)}
+.rail-btn.r-fav.on .rail-ic{color:#29c8c1}.rail-btn.r-like.on .rail-ic{color:#650019}
+.dm-msg.mine .dm-bubble{background:linear-gradient(125deg,rgba(41,200,193,.16),rgba(101,0,25,.12));border-color:rgba(41,200,193,.27)}
+.app-version-badge{border-color:rgba(41,200,193,.35);box-shadow:0 4px 20px rgba(101,0,25,.10)}
+
+/* Restore the original musical clef and override every previous palette. */
+:root,.cstudio{--red:#650019;--red-bright:#b94867;--brand:#650019;--brand-ink:#b94867;--like:#650019;--fav:#29c8c1}
+:root[data-theme="light"]{--brand-ink:#650019}
+.brand .logo-mark,.auth-brand .logo-mark{height:31px;width:auto;transform:translateY(-3px)}
+.modal-share .repost-opt[aria-pressed="true"] .share-ic,.modal-share .repost-opt[aria-pressed="true"]:hover .share-ic{background:linear-gradient(135deg,#650019,#430011);color:#fff;border-color:#29c8c1;box-shadow:0 5px 18px #65001933}
+.modal-share .share-opt:not(.repost-opt) .share-ic{background:linear-gradient(135deg,rgba(41,200,193,.17),rgba(101,0,25,.10));border-color:rgba(41,200,193,.32)}
+.modal-share .share-opt:not(.repost-opt):hover .share-ic,.modal-share .share-opt:not(.repost-opt):focus-visible .share-ic{background:linear-gradient(135deg,#29c8c1,#168b92);color:#fff;border-color:#29c8c1}
+.rail-btn.r-like.on .rail-ic,.c-like.on{color:#650019;filter:drop-shadow(0 0 1px #fff9)}
+.p-follow:not(.btn-primary){border-color:#29c8c1;background:rgba(41,200,193,.14)}
+button:focus-visible,a:focus-visible,[role="button"]:focus-visible{outline-color:#29c8c1}

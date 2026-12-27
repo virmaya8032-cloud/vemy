@@ -1,0 +1,26 @@
+{
+  "name": "vemy-spark",
+  "private": true,
+  "type": "module",
+  "description": "Vemy (Video My & Yours) on Firebase Spark + Cloudinary Free. No Cloud Functions, no Cloud Storage.",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "dev": "node tools/dev-server.js",
+    "e2e": "node test/e2e.js",
+    "build:firebase": "npm --prefix web-build run build",
+    "e2e:vemy": "node test/e2e-vemy.js",
+    "e2e:memories": "node test/e2e-memories.js",
+    "e2e:play": "node test/e2e-play.js",
+    "e2e:settings": "node test/e2e-settings.js",
+    "e2e:media": "node test/e2e-media.js",
+    "e2e:feedload": "node test/e2e-feedload.js",
+    "e2e:speed": "node test/e2e-speed.js",
+    "e2e:create": "node test/e2e-create.js",
+    "e2e:admin": "node test/e2e-admin.js"
+  },
+  "devDependencies": {
+    "express": "^4.21.2",
+    "multer": "^2.0.2",
+    "playwright-core": "^1.48.2"
+  }
+}

@@ -1,0 +1,28 @@
+/* Reference-style compact profile, layered after Tiotik profile v1. */
+.profile-social { max-width:480px; width:100%; padding:0 0 28px; }
+.profile-social .p-head { gap:12px; padding:0 16px; margin-bottom:14px; }
+.profile-social .p-topline { min-height:48px; gap:6px; }
+.profile-social .p-topline h1 { flex:1; font-size:15px; font-weight:700; }
+.profile-social .p-topline .p-back { flex:0 0 32px; width:32px; }
+.profile-social .p-header-tools { display:flex; align-items:center; gap:2px; min-width:68px; justify-content:flex-end; }
+.profile-social .p-header-tools .icon-btn, .profile-social .p-header-tools .p-share { width:32px; height:36px; min-height:36px; padding:6px; background:transparent; border:0; }
+.profile-social .p-header-tools svg { width:21px; height:21px; }
+.profile-social .p-avatar .avatar { width:88px !important; height:88px !important; }
+.profile-social .p-info { gap:12px; }
+.profile-social .p-handle { font-size:16px; }
+.profile-social .p-stats { gap:18px; }
+.profile-social .p-stat { min-width:66px; font-size:12px; line-height:1.2; }
+.profile-social .p-stat strong { font-size:17px; }
+.profile-social .p-actions .btn-row { flex-wrap:nowrap; justify-content:center; gap:5px; }
+.profile-social .p-actions .btn { min-height:40px; border-radius:6px; font-size:13px; padding:8px 12px; }
+.profile-social .p-follow, .profile-social .p-message { min-width:108px; }
+.profile-social .p-message svg { display:none; }
+.profile-social .p-actions .p-more { min-width:36px; padding:8px; }
+.profile-social .p-bio { max-width:350px; font-size:13px; line-height:1.4; }
+.profile-social .p-tabs { margin:0 0 2px; justify-content:center; }
+.profile-social .p-tabs > * { max-width:none; padding:12px 8px; font-size:13px; }
+.profile-social .p-grid > .grid { grid-template-columns:repeat(3,minmax(0,1fr)); gap:2px; }
+.profile-social .p-grid .tile-media { aspect-ratio:3/4; border-radius:0; }
+.profile-social .p-grid .tile-metric { left:4px; bottom:5px; font-size:11px; }
+@media(min-width:761px) { .profile-social { margin-top:10px; border:1px solid var(--line); border-radius:12px; overflow:hidden; } }
+@media(max-width:360px) { .profile-social .p-head {padding:0 8px;} .profile-social .p-follow,.profile-social .p-message{min-width:96px;} }

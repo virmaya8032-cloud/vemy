@@ -1,0 +1,21 @@
+/* Tiotik repost: colour follows acknowledged saved state. */
+.modal-share .share-opt{cursor:pointer;touch-action:manipulation;position:relative}
+.modal-share .share-opt>*{pointer-events:none}
+.modal-share .repost-opt[aria-pressed="false"] .share-ic,
+.modal-share .repost-opt[aria-pressed="false"]:hover .share-ic{background:var(--glass-soft,var(--bg-2,#fff));color:var(--glass-text,var(--text,#18202c));border:1px solid var(--glass-edge,var(--line,#dce1e9));box-shadow:inset 0 1px 0 #ffffff40}
+.modal-share .repost-opt[aria-pressed="true"] .share-ic,
+.modal-share .repost-opt[aria-pressed="true"]:hover .share-ic{background:linear-gradient(135deg,#ff3659,#e91d4d);color:#fff;border:1px solid #ff6681;box-shadow:0 5px 18px #ff365933}
+.modal-share .share-opt:focus-visible{outline:3px solid #29c8c1;outline-offset:4px;border-radius:12px}
+.modal-share .repost-opt[aria-busy="true"]{cursor:progress;opacity:.65}
+
+/* Shared action styling: neutral controls remain usable; persistent state uses theme colours. */
+:root,.cstudio{--fav:#29c8c1;--like:#ff3659}
+button:not(:disabled),[role="button"]:not([aria-disabled="true"]){cursor:pointer;touch-action:manipulation}
+button:focus-visible,a:focus-visible,[role="button"]:focus-visible{outline:3px solid #29c8c1;outline-offset:3px}
+button[aria-busy="true"]{cursor:progress;opacity:.65}
+.icon-btn>svg,.rail-btn .rail-ic,.rail-btn>strong,.rail-follow>svg{pointer-events:none}
+.modal-share .share-opt:not(.repost-opt) .share-ic{background:linear-gradient(135deg,rgba(41,200,193,.17),rgba(255,54,89,.10));color:var(--glass-text,var(--text,#18202c));border:1px solid rgba(41,200,193,.32);box-shadow:inset 0 1px 0 #ffffff40}
+.modal-share .share-opt:not(.repost-opt):hover .share-ic,.modal-share .share-opt:not(.repost-opt):focus-visible .share-ic{background:linear-gradient(135deg,#29c8c1,#168b92);color:#fff;border-color:#29c8c1}
+.rail-btn.r-fav.on .rail-ic{color:#29c8c1}
+.rail-btn.r-like.on .rail-ic,.c-like.on{color:#ff3659}
+.p-follow:not(.btn-primary){border-color:#29c8c1;color:var(--glass-text,var(--text));background:rgba(41,200,193,.14)}

@@ -1,0 +1,3 @@
+{ "name": "tiktik-web-build", "private": true, "type": "module",
+  "scripts": { "build": "esbuild entry.js --bundle --format=esm --minify --target=es2020 --outfile=../public/vendor/firebase.js --legal-comments=linked" },
+  "devDependencies": { "esbuild": "0.24.2", "firebase": "11.10.0" } }

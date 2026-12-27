@@ -1,0 +1,50 @@
+/* Tiotik profile update v1 — scoped to profile pages only. */
+.profile-social { max-width: 1080px; padding: 0 22px 40px; }
+.profile-social .p-head { flex-direction: column; align-items: center; text-align: center; gap: 16px; margin: 0 0 22px; }
+.profile-social .p-topline { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 60px; gap: 12px; }
+.profile-social .p-topline h1 { margin: 0; font-size: 18px; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
+.profile-social .p-back, .profile-social .p-top-spacer { width: 40px; flex: 0 0 40px; }
+.profile-social .p-back svg { transform: rotate(-90deg); }
+.profile-social .p-avatar { line-height: 0; }
+.profile-social .p-info { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 15px; }
+.profile-social .p-handle { display: flex; align-items: center; justify-content: center; gap: 5px; margin: 0; font-size: 18px; font-weight: 700; overflow-wrap: anywhere; }
+.profile-social .p-stats { display: flex; justify-content: center; flex-wrap: nowrap; gap: 30px; }
+.profile-social .p-stat { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 68px; font-size: 13px; }
+.profile-social .p-stat strong { margin: 0; font-size: 18px; line-height: 1.2; font-weight: 750; }
+.profile-social .p-actions { width: 100%; }
+.profile-social .p-actions .btn-row { justify-content: center; gap: 8px; }
+.profile-social .p-actions .btn { min-height: 43px; border-radius: 8px; }
+.profile-social .p-follow, .profile-social .p-message { min-width: 128px; justify-content: center; }
+.profile-social .p-message { color: var(--text); background: var(--bg-3); }
+.profile-social .p-message svg { width: 18px; height: 18px; }
+.profile-social .p-bio { max-width: 460px; line-height: 1.5; font-size: 14px; }
+.profile-social .p-bio:empty { display: none; }
+.profile-social .p-tabs { justify-content: center; margin-bottom: 2px; gap: 0; }
+.profile-social .p-tabs > * { flex: 1; max-width: 180px; text-align: center; }
+.profile-social .p-grid > .grid { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 3px; }
+.profile-social .p-grid .tile { gap: 0; }
+.profile-social .p-grid .tile-media { aspect-ratio: 3 / 4; border-radius: 0; }
+.profile-social .p-grid .tile-meta { padding: 8px; }
+.profile-social .p-grid .empty-state { min-height: 220px; }
+@media(max-width:760px) {
+ .profile-social { padding: 0 0 28px; }
+ .profile-social .p-head { padding: 0 12px; gap: 12px; margin-bottom: 15px; }
+ .profile-social .p-topline { min-height: 48px; }
+ .profile-social .p-topline h1 { font-size: 16px; }
+ .profile-social .p-avatar .avatar { width: 96px !important; height: 96px !important; }
+ .profile-social .p-info { gap: 13px; }
+ .profile-social .p-handle { font-size: 16px; }
+ .profile-social .p-stats { gap: 18px; }
+ .profile-social .p-stat { font-size: 12px; min-width: 65px; }
+ .profile-social .p-stat strong { font-size: 17px; }
+ .profile-social .p-actions .btn-row { gap: 6px; }
+ .profile-social .p-follow, .profile-social .p-message { min-width: 102px; padding: 9px 12px; }
+ .profile-social .p-actions .icon-only { padding: 9px; }
+ .profile-social .p-bio { font-size: 13px; }
+ .profile-social .p-grid > .grid { gap: 2px; }
+ .profile-social .tile-metric { left: 4px; bottom: 5px; font-size: 11px; gap: 2px; }
+}
+@media(max-width:360px) {
+ .profile-social .p-actions .btn-row { gap: 4px; }
+ .profile-social .p-follow, .profile-social .p-message { min-width: 88px; padding: 8px 9px; }
+}

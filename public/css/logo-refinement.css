@@ -1,0 +1,4 @@
+.brand .logo-mark,.auth-brand .logo-mark{height:37px;width:auto;transform:translateY(-2px)}
+.wordmark::after,.brand .wordmark::after,.auth-brand .wordmark::after{content:none;display:none}
+.wordmark .wordmark-o{color:#29c8c1;background:linear-gradient(90deg,#29c8c1 0 50%,#650019 50% 100%);background-clip:text;-webkit-background-clip:text;-webkit-text-fill-color:transparent}
+@media(forced-colors:active){.wordmark .wordmark-o{background:none;color:CanvasText;-webkit-text-fill-color:CanvasText}}

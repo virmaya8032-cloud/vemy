@@ -1,0 +1,1285 @@
+rules_version = '2';
+// Vemy ("Video My & Yours") on Firebase Spark: there is no server, so every write comes from the browser and these
+// rules are the only line of defence. Principles:
+//  - people can only create content as themselves, with fixed field lists and size limits;
+//  - every counter (likes, comments, followers...) may only move by exactly 1, and only together
+//    with the document that justifies it in the same batch (checked with exists/getAfter);
+//  - posting, commenting, messaging and reporting are rate-limited by timestamps the same batch
+//    must stamp in users/{uid}/private/limits (and videos have a daily cap);
+//  - roles, verification and suspension can only be changed by an admin (role set in the console);
+//  - deny by default; non-public videos (Followers, Circle, Only me) keep their media in Firestore
+//    (vmedia/...), so the same membership checks protect the video file and its thumbnail.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function userPath(u) { return /databases/$(database)/documents/users/$(u); }
+    function me() { return get(userPath(request.auth.uid)).data; }
+    function active() { return signedIn() && exists(userPath(request.auth.uid)) && me().suspended == false; }
+    function verified() { return request.auth.token.email_verified == true; }
+    // The verified owner account (checked from the signed ID token, not from the page) and admins set in the console.
+    function isOwnerAccount() { return signedIn() && request.auth.token.email == 'vir8030@gmail.com' && request.auth.token.email_verified == true; }
+    function isAdmin() { return isOwnerAccount() || (signedIn() && exists(userPath(request.auth.uid)) && me().role == 'admin'); }
+    function nd() { return request.resource.data; }
+    function od() { return resource.data; }
+    function onlyChanged(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function blockPath(a, b) { return /databases/$(database)/documents/blocks/$(a + '_' + b); }
+    function blockedEither(a, b) { return exists(blockPath(a, b)) || exists(blockPath(b, a)); }
+    function videoPath(v) { return /databases/$(database)/documents/videos/$(v); }
+    function commentPath(c) { return /databases/$(database)/documents/comments/$(c); }
+    function followPath(a, b) { return /databases/$(database)/documents/follows/$(a + '_' + b); }
+    function limitsPath() { return /databases/$(database)/documents/users/$(request.auth.uid)/private/limits; }
+    function today() { return int(request.time.toMillis() / 86400000); }
+    function circlePath(c) { return /databases/$(database)/documents/circles/$(c); }
+    function memberPath(c, u) { return /databases/$(database)/documents/circles/$(c)/members/$(u); }
+    function isMember(c) { return signedIn() && exists(memberPath(c, request.auth.uid)); }
+    function vmediaPath(v) { return /databases/$(database)/documents/vmedia/$(v); }
+    // a new audience for a post (owner edits): a Circle I'm in; posts made with others stay where all agreed
+    // (or Only me); a "keep for N days" end date can only be dropped, and only off a Circle post's audience
+    function audienceOk() {
+      return (request.resource.data.privacy == 'circle'
+          ? (request.resource.data.circleId is string && isMember(request.resource.data.circleId))
+          : (request.resource.data.get('circleId', null) == null || request.resource.data.get('circleId', null) == resource.data.get('circleId', null)))
+        && (!('expiresAt' in request.resource.data) || (request.resource.data.privacy == 'circle' && request.resource.data.expiresAt == resource.data.get('expiresAt', null)))
+        && ((resource.data.get('roomId', null) == null && resource.data.get('projectId', null) == null)
+          || request.resource.data.privacy == 'private'
+          || (request.resource.data.privacy == resource.data.privacy && request.resource.data.get('circleId', null) == resource.data.get('circleId', null)));
+    }
+    function projPath(p) { return /databases/$(database)/documents/projects/$(p); }
+    function contribPath(p, c) { return /databases/$(database)/documents/projects/$(p)/contribs/$(c); }
+    // Play Together rooms: private to the host and the people invited (and, for a Circle room, still members).
+    function roomPath(r) { return /databases/$(database)/documents/rooms/$(r); }
+    function roomOk(rm) { return (rm.circleId == null || isMember(rm.circleId)) && !exists(blockPath(rm.hostId, request.auth.uid)); }
+    function canSeeRoom(rm) {
+      return signedIn() && (rm.hostId == request.auth.uid
+        || (request.auth.uid in rm.invited && rm.members.get(request.auth.uid, 'invited') in ['invited', 'accepted'] && roomOk(rm) && notExpired(rm)));
+    }
+    function isPlayer(rm) {
+      return signedIn() && (rm.hostId == request.auth.uid
+        || (request.auth.uid in rm.invited && rm.members.get(request.auth.uid, 'invited') == 'accepted' && roomOk(rm) && notExpired(rm)));
+    }
+    // Memories (shared projects). Who may see one: its organiser, or invited members of its Circle
+    // (all members when "everyone" is set). "Questions for your future self" are owner-only.
+    function canSeeProject(p) {
+      return signedIn() && (p.ownerId == request.auth.uid
+        || (isMember(p.circleId) // "future" projects have no Circle
+          && (p.everyone == true || request.auth.uid in p.invited)
+          && !exists(blockPath(p.ownerId, request.auth.uid))));
+    }
+    // For listing a Circle's memories (title only); the block check needs the organiser, so it is applied
+    // when opening a project and to every contribution and file instead.
+    function canListProject(p) {
+      return signedIn() && isMember(p.circleId) && (p.everyone == true || request.auth.uid in p.invited);
+    }
+    // Group Memories: answers stay hidden from everyone but their author until the deadline or an early reveal.
+    function isRevealed(p) { return p.type != 'group' || p.revealed == true || request.time >= p.deadline; }
+    // Contributions are accepted while the project is not finalised, before its deadline and (Group) before the reveal.
+    function isOpen(p) {
+      return p.finalized == false && (p.deadline == null || request.time < p.deadline) && !(p.type == 'group' && p.revealed == true);
+    }
+
+    // The same write must stamp limits.{field} with request.time, and the previous stamp must be
+    // at least `secs` seconds old.
+    function rateOk(field, secs) {
+      return getAfter(limitsPath()).data.get(field, null) == request.time
+        && (!exists(limitsPath()) || get(limitsPath()).data.get(field, timestamp.value(0)) < request.time - duration.value(secs, 's'));
+    }
+    // At least 10 seconds between posts (no daily limit); posts are still counted in limits.postsToday.
+    function postQuotaOk() {
+      return rateOk('lastPost', 10)
+        && getAfter(limitsPath()).data.postDay == today();
+    }
+    // Who may see a video (and so its comments, reactions, thumbnail and media):
+    // Public: everyone · Followers: people who follow the owner · Circle: current members · Only me: the owner.
+    // Circle posts and Play sessions can be kept for a set time (7 or 30 days). After that only the
+    // owner can still open them (to delete them); everyone else is refused, media included.
+    function notExpired(x) { return x.get('expiresAt', null) == null || request.time < x.expiresAt; }
+    function visibleVideo(v) { return canSeeVideo(v) && ((signedIn() && v.ownerId == request.auth.uid) || notExpired(v)); }
+    // an expired Circle post may be cleared away by any member of that Circle
+    function expiredCirclePost(v) { return v.privacy == 'circle' && v.get('expiresAt', null) != null && request.time > v.expiresAt && isMember(v.circleId); }
+    // The uploader's own Cloudinary folder. An upload preset may add its own folder in front
+    // (older presets: "tiktik/" or "tiotik/"), so that is accepted too - but always this person's folder.
+    function mediaFolder(kind) { return '((tiktik|tiotik)/)?(vemy|tiktik|tiotik)/' + kind + '/' + request.auth.uid; }
+    // someone else's folder: an admin moving a post's file keeps it in its owner's folder
+    function mediaFolderOf(kind, uid) { return '((tiktik|tiotik)/)?(vemy|tiktik|tiotik)/' + kind + '/' + uid; }
+    function canSeeVideo(v) {
+      return (v.privacy == 'public' && v.hidden == false)
+        || (signedIn() && v.ownerId == request.auth.uid)
+        || (v.privacy == 'followers' && v.hidden == false && signedIn() && exists(followPath(request.auth.uid, v.ownerId)))
+        || (v.privacy == 'circle' && v.hidden == false && isMember(v.circleId));
+    }
+
+    // ---------------- users ----------------
+    match /users/{uid} {
+      allow read: if true; // public profile: no email or private settings live here
+      allow create: if signedIn() && request.auth.uid == uid
+        && nd().keys().hasOnly(['username', 'usernameLower', 'displayName', 'displayLower', 'bio', 'avatarId', 'verified', 'role', 'suspended', 'suspendedReason', 'followers', 'following', 'createdAt'])
+        && nd().keys().hasAll(['username', 'usernameLower', 'displayName', 'displayLower', 'bio', 'avatarId', 'verified', 'role', 'suspended', 'followers', 'following', 'createdAt'])
+        && nd().username is string && nd().username.matches('[A-Za-z0-9_.]{3,24}')
+        && nd().usernameLower == nd().username.lower()
+        && nd().displayName is string && nd().displayName.size() >= 1 && nd().displayName.size() <= 40
+        && nd().displayLower == nd().displayName.lower()
+        && nd().bio == '' && nd().avatarId == null
+        && nd().verified == false && nd().role == 'user' && nd().suspended == false
+        && nd().followers == 0 && nd().following == 0 && nd().createdAt == request.time
+        && getAfter(/databases/$(database)/documents/usernames/$(nd().usernameLower)).data.uid == uid;
+      allow update: if
+        // own profile edits
+        (signedIn() && request.auth.uid == uid && active() && onlyChanged(['displayName', 'displayLower', 'bio', 'avatarId'])
+          && nd().displayName is string && nd().displayName.size() >= 1 && nd().displayName.size() <= 40
+          && nd().displayLower == nd().displayName.lower()
+          && nd().bio is string && nd().bio.size() <= 160
+          && (nd().avatarId == null || (nd().avatarId is string && nd().avatarId.matches('(tiktik|tiotik|vemy)/avatars/' + uid + '/[A-Za-z0-9_-]{6,80}'))))
+        // my own privacy choices: who can message me, which notifications I don't want (public on purpose:
+        // other people's apps must respect them, and the rules below check them)
+        || (signedIn() && request.auth.uid == uid && active() && onlyChanged(['dmPolicy', 'notifOff'])
+          && (!('dmPolicy' in nd()) || nd().dmPolicy in ['friends', 'chatted', 'none'])
+          && (!('notifOff' in nd()) || (nd().notifOff is list && nd().notifOff.size() <= 16
+            && nd().notifOff.toSet().hasOnly(['like', 'comment', 'reply', 'mention', 'follow', 'repost', 'remix', 'join', 'memory', 'room', 'turn', 'watch', 'voice', 'tag']))))
+        // changing my username: at most once every 30 days; the new name is claimed and the old one
+        // released in the same write, so two people can never hold the same name
+        || (signedIn() && request.auth.uid == uid && active() && onlyChanged(['username', 'usernameLower', 'usernameChangedAt'])
+          && nd().username is string && nd().username.matches('[A-Za-z0-9_.]{3,24}') && nd().usernameLower == nd().username.lower()
+          && nd().usernameChangedAt == request.time
+          && (od().get('usernameChangedAt', null) == null || request.time > od().usernameChangedAt + duration.value(30, 'd'))
+          && getAfter(/databases/$(database)/documents/usernames/$(nd().usernameLower)).data.uid == uid
+          && (nd().usernameLower == od().usernameLower || !existsAfter(/databases/$(database)/documents/usernames/$(od().usernameLower))))
+        // "I used Vemy today": only the time of now, at most once an hour (counted in the public user numbers)
+        || (signedIn() && request.auth.uid == uid && active() && onlyChanged(['activeAt'])
+          && nd().activeAt == request.time
+          && (!('activeAt' in od()) || request.time > od().activeAt + duration.value(1, 'h')))
+        // my "following" moves with a follow I create/delete (lastFollowee names it)
+        || (signedIn() && request.auth.uid == uid && onlyChanged(['following', 'lastFollowee'])
+          && ((nd().following == od().following + 1 && !exists(followPath(uid, nd().lastFollowee)) && existsAfter(followPath(uid, nd().lastFollowee)))
+            || (nd().following == od().following - 1 && exists(followPath(uid, nd().lastFollowee)) && !existsAfter(followPath(uid, nd().lastFollowee)))))
+        // my "followers" drops when I remove a follower (block / remove follower)
+        || (signedIn() && request.auth.uid == uid && onlyChanged(['followers', 'lastFollower'])
+          && nd().followers == od().followers - 1 && exists(followPath(nd().lastFollower, uid)) && !existsAfter(followPath(nd().lastFollower, uid)))
+        // someone follows / unfollows me
+        || (signedIn() && request.auth.uid != uid && onlyChanged(['followers'])
+          && ((nd().followers == od().followers + 1 && !exists(followPath(request.auth.uid, uid)) && existsAfter(followPath(request.auth.uid, uid)))
+            || (nd().followers == od().followers - 1 && exists(followPath(request.auth.uid, uid)) && !existsAfter(followPath(request.auth.uid, uid)))))
+        // someone I follow removes me as a follower
+        || (signedIn() && request.auth.uid != uid && onlyChanged(['following'])
+          && nd().following == od().following - 1 && exists(followPath(uid, request.auth.uid)) && !existsAfter(followPath(uid, request.auth.uid)))
+        // moderators
+        || (isAdmin() && request.auth.uid != uid && onlyChanged(['suspended', 'suspendedReason', 'verified', 'copyrightStrikes', 'guidelineStrikes', 'avatarId'])
+          && nd().suspended is bool && nd().verified is bool
+          // an admin can only remove a profile photo, never put one in
+          && (nd().get('avatarId', null) == od().get('avatarId', null) || nd().get('avatarId', null) == null)
+          && (!('copyrightStrikes' in nd()) || (nd().copyrightStrikes is int && nd().copyrightStrikes >= 0 && nd().copyrightStrikes <= 100))
+          && (!('guidelineStrikes' in nd()) || (nd().guidelineStrikes is int && nd().guidelineStrikes >= 0 && nd().guidelineStrikes <= 100)));
+      allow delete: if active() && request.auth.uid == uid; // a suspended account is kept (evidence) until an admin decides
+
+      // settings only I can see (defaults for new posts)
+      match /private/settings {
+        allow get: if signedIn() && request.auth.uid == uid;
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && nd().keys().hasOnly(['defaultPrivacy', 'defaultComments', 'defaultRemix', 'breakMinutes'])
+          && (!('breakMinutes' in nd()) || nd().breakMinutes in [0, 15, 30, 45, 60, 90])
+          && (!('defaultPrivacy' in nd()) || nd().defaultPrivacy in ['public', 'followers', 'circle', 'private'])
+          && (!('defaultComments' in nd()) || nd().defaultComments is bool)
+          && (!('defaultRemix' in nd()) || nd().defaultRemix is bool);
+        allow delete: if signedIn() && request.auth.uid == uid;
+      }
+      // time spent on Vemy today, added up across my devices (only I can see it)
+      match /private/usage {
+        allow get, delete: if signedIn() && request.auth.uid == uid;
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && nd().keys().hasOnly(['day', 'ms']) && nd().day is string && nd().day.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')
+          && nd().ms is int && nd().ms >= 0 && nd().ms <= 86400000;
+      }
+      match /private/limits {
+        allow get: if signedIn() && request.auth.uid == uid;
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && nd().keys().hasOnly(['lastPost', 'lastComment', 'lastMessage', 'lastReport', 'lastMedia', 'lastCircle', 'lastInvite', 'lastProject', 'lastContrib', 'lastRoom', 'lastShare', 'lastWatch', 'lastVoice', 'lastBlocked', 'lastAnnounce', 'postDay', 'postsToday'])
+          && stampOk('lastPost') && stampOk('lastComment') && stampOk('lastMessage') && stampOk('lastReport') && stampOk('lastBlocked')
+          && stampOk('lastMedia') && stampOk('lastCircle') && stampOk('lastInvite') && stampOk('lastProject') && stampOk('lastContrib') && stampOk('lastRoom')
+          && stampOk('lastShare') && stampOk('lastWatch') && stampOk('lastVoice') && stampOk('lastAnnounce')
+          && postCountOk();
+        // Stamps can only be set to "now" (or left as they were) - never moved back to dodge a limit.
+        function stampOk(f) {
+          return !(f in nd()) || nd()[f] == request.time || (resource != null && f in od() && nd()[f] == od()[f]);
+        }
+        function postCountOk() {
+          return (!('postsToday' in nd()) && !('postDay' in nd()))
+            || (resource != null && nd().get('postsToday', 0) == od().get('postsToday', 0) && nd().get('postDay', 0) == od().get('postDay', 0))
+            || (nd().postDay == today() && nd().postsToday == ((resource != null && od().get('postDay', -1) == today()) ? od().get('postsToday', 0) + 1 : 1)
+                && nd().get('lastPost', null) == request.time);
+        }
+      }
+      match /private/prefs {
+        allow read, write: if signedIn() && request.auth.uid == uid
+          && (request.method == 'delete' || request.method == 'get' || (nd().keys().hasOnly(['affinity']) && nd().affinity is map && nd().affinity.size() <= 20));
+      }
+      match /watch/{vid} {
+        allow read, delete: if signedIn() && request.auth.uid == uid;
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && nd().keys().hasOnly(['lastAt', 'views', 'ms', 'completed']) && nd().lastAt == request.time
+          && nd().views is int && nd().ms is number && nd().completed is int;
+      }
+      match /notifications/{nid} {
+        allow read, delete: if signedIn() && request.auth.uid == uid;
+        allow update: if signedIn() && request.auth.uid == uid && onlyChanged(['read']) && nd().read == true;
+        allow create: if active() && request.auth.uid != uid
+          && nd().keys().hasOnly(['actorId', 'type', 'videoId', 'commentId', 'circleId', 'projectId', 'roomId', 'watchId', 'inviteId', 'announceId', 'read', 'createdAt'])
+          && nd().actorId == request.auth.uid && nd().read == false && nd().createdAt == request.time
+          && !exists(blockPath(uid, request.auth.uid))
+          && !(nd().type in get(userPath(uid)).data.get('notifOff', []))
+          && validNotification(nd());
+        // Each notification is tied to a real action, with a fixed id, so it can't be repeated or invented.
+        function validNotification(n) {
+          return (n.type == 'announce' && isAdmin() && nid == 'announce_' + n.announceId
+              && exists(/databases/$(database)/documents/announcements/$(n.announceId))
+              && n.videoId == null && n.commentId == null)
+            || (n.type == 'cinvite' && nid == 'cinvite_' + n.circleId + '_' + request.auth.uid && n.inviteId is string
+              && get(/databases/$(database)/documents/circles/$(n.circleId)/invites/$(n.inviteId)).data.createdBy == request.auth.uid
+              && n.videoId == null && n.commentId == null)
+            || (n.type == 'like' && nid == 'like_' + n.videoId + '_' + request.auth.uid
+              && get(videoPath(n.videoId)).data.ownerId == uid
+              && exists(/databases/$(database)/documents/videos/$(n.videoId)/likes/$(request.auth.uid)))
+            || (n.type == 'follow' && nid == 'follow_' + request.auth.uid && exists(followPath(request.auth.uid, uid)))
+            || (n.type == 'comment' && nid == 'comment_' + n.commentId
+              && get(commentPath(n.commentId)).data.uid == request.auth.uid
+              && get(videoPath(get(commentPath(n.commentId)).data.videoId)).data.ownerId == uid)
+            || (n.type == 'reply' && nid == 'reply_' + n.commentId
+              && get(commentPath(n.commentId)).data.uid == request.auth.uid
+              && get(commentPath(get(commentPath(n.commentId)).data.parentId)).data.uid == uid)
+            || (n.type == 'mention' && n.commentId != null && nid == 'mention_' + n.commentId
+              && get(commentPath(n.commentId)).data.uid == request.auth.uid
+              && get(commentPath(n.commentId)).data.body.lower().matches('.*@' + get(userPath(uid)).data.usernameLower + '([^a-z0-9_.].*)?'))
+            || (n.type == 'mention' && n.commentId == null && nid == 'mentionv_' + n.videoId
+              && get(videoPath(n.videoId)).data.ownerId == request.auth.uid
+              && get(videoPath(n.videoId)).data.caption.lower().matches('(.*\\s)?@' + get(userPath(uid)).data.usernameLower + '([^a-z0-9_.].*)?'))
+            || (n.type == 'repost' && nid == 'repost_' + n.videoId + '_' + request.auth.uid
+              && get(videoPath(n.videoId)).data.ownerId == uid
+              && exists(/databases/$(database)/documents/videos/$(n.videoId)/reposts/$(request.auth.uid)))
+            || (n.type == 'join' && nid == 'join_' + n.circleId + '_' + request.auth.uid
+              && get(circlePath(n.circleId)).data.ownerId == uid && exists(memberPath(n.circleId, request.auth.uid)))
+            || (n.type == 'room' && nid == 'room_' + n.roomId
+              && get(roomPath(n.roomId)).data.hostId == request.auth.uid && uid in get(roomPath(n.roomId)).data.invited)
+            || (n.type == 'turn' && nid == 'turn_' + n.roomId + '_' + string(get(roomPath(n.roomId)).data.turn)
+              && isPlayer(get(roomPath(n.roomId)).data)
+              && get(roomPath(n.roomId)).data.order[get(roomPath(n.roomId)).data.turn] == uid)
+            || (n.type == 'memory' && nid == 'memory_' + n.projectId
+              && get(projPath(n.projectId)).data.ownerId == request.auth.uid
+              && (uid in get(projPath(n.projectId)).data.invited || get(projPath(n.projectId)).data.everyone == true))
+            || (n.type == 'watch' && nid == 'watch_' + n.watchId
+              && get(/databases/$(database)/documents/watch/$(n.watchId)).data.hostId == request.auth.uid
+              && uid in get(/databases/$(database)/documents/watch/$(n.watchId)).data.members)
+            || (n.type == 'voice' && nid == 'voice_' + n.videoId + '_' + n.commentId
+              && get(videoPath(n.videoId)).data.ownerId == uid
+              && get(/databases/$(database)/documents/videos/$(n.videoId)/voices/$(n.commentId)).data.uid == request.auth.uid)
+            || (n.type == 'tag' && nid == 'tag_' + n.videoId
+              && exists(/databases/$(database)/documents/videos/$(n.videoId)/tags/$(uid))
+              && get(/databases/$(database)/documents/videos/$(n.videoId)/tags/$(uid)).data.by == request.auth.uid)
+            // an admin removed this person's video after a copyright notice (they are told and may send a counter notice)
+            || (n.type == 'copyright' && nid == 'copyright_' + n.videoId && isAdmin()
+              && get(videoPath(n.videoId)).data.ownerId == uid && get(videoPath(n.videoId)).data.hidden == true)
+            // an admin tells someone who reported a post or comment what was decided
+            || (n.type in ['report_actioned', 'report_dismissed'] && isAdmin()
+              && ((n.videoId != null && nid == 'rptv_' + n.videoId
+                    && get(/databases/$(database)/documents/reports/$(uid + '_video_' + n.videoId)).data.status == (n.type == 'report_actioned' ? 'actioned' : 'dismissed'))
+                || (n.videoId == null && n.commentId != null && nid == 'rptc_' + n.commentId
+                    && get(/databases/$(database)/documents/reports/$(uid + '_comment_' + n.commentId)).data.status == (n.type == 'report_actioned' ? 'actioned' : 'dismissed'))))
+            // an admin removed this person's post for breaking the Community Guidelines (a strike)
+            || (n.type == 'guidelines' && nid == 'guidelines_' + n.videoId && isAdmin()
+              && get(videoPath(n.videoId)).data.ownerId == uid && get(videoPath(n.videoId)).data.hidden == true)
+            || (n.type == 'remix' && nid == 'remix_' + n.videoId
+              && get(videoPath(n.videoId)).data.ownerId == request.auth.uid
+              && get(videoPath(get(videoPath(n.videoId)).data.remixOf)).data.ownerId == uid);
+        }
+      }
+      match /{rest=**} { allow read, write: if false; }
+    }
+
+    match /{path=**}/tags/{t} {
+      allow list: if signedIn() && isMember(resource.data.circleId);
+    }
+
+    // ---------------- Watch Together ----------------
+    // watch/{sid}: a short session (≤2 h) where up to 8 people watch the same video in sync.
+    // Only the people in `members` can read it; for a Circle video they must also still be in the Circle.
+    // Anyone in the session can play/pause/seek (state); only the host can switch video or end it.
+    match /watch/{sid} {
+      function W() { return get(/databases/$(database)/documents/watch/$(sid)).data; }
+      function inSession(w) {
+        return signedIn() && request.auth.uid in w.members && w.expiresAt > request.time
+          && (w.get('circleId', null) == null || isMember(w.circleId));
+      }
+      function validState(st) {
+        return st.keys().hasOnly(['playing', 'pos', 'by', 'at']) && st.playing is bool
+          && st.pos is number && st.pos >= 0 && st.pos <= 36000 && st.by == request.auth.uid && st.at == request.time;
+      }
+      function watchable(v, circleId) {
+        return (v.privacy == 'public' && v.hidden == false && circleId == null)
+          || (v.privacy == 'circle' && circleId == v.circleId && isMember(v.circleId) && notExpired(v));
+      }
+      allow get: if inSession(resource.data);
+      allow list: if signedIn() && request.auth.uid in resource.data.members;
+      allow create: if active()
+        && nd().keys().hasOnly(['hostId', 'videoId', 'circleId', 'members', 'state', 'here', 'createdAt', 'expiresAt'])
+        && nd().hostId == request.auth.uid && nd().createdAt == request.time
+        && nd().expiresAt is timestamp && nd().expiresAt > request.time && nd().expiresAt <= request.time + duration.value(125, 'm')
+        && nd().members is list && nd().members.size() >= 2 && nd().members.size() <= 8 && request.auth.uid in nd().members
+        && nd().members.toSet().size() == nd().members.size()
+        && (nd().circleId == null || (nd().circleId is string && isMember(nd().circleId)))
+        && watchable(get(videoPath(nd().videoId)).data, nd().circleId)
+        && validState(nd().state) && nd().here.keys().hasOnly([request.auth.uid]) && nd().here[request.auth.uid] == request.time
+        && rateOk('lastWatch', 10);
+      allow update: if inSession(resource.data) && (
+          (onlyChanged(['state']) && validState(nd().state))
+          || (onlyChanged(['here']) && nd().here.diff(od().here).affectedKeys().hasOnly([request.auth.uid]) && nd().here[request.auth.uid] == request.time)
+          || (request.auth.uid == od().hostId && onlyChanged(['videoId', 'state']) && validState(nd().state)
+            && watchable(get(videoPath(nd().videoId)).data, od().get('circleId', null))));
+      allow delete: if signedIn() && (od().hostId == request.auth.uid || od().expiresAt <= request.time);
+      match /chat/{mid} {
+        allow get, list: if inSession(W());
+        allow create: if inSession(W()) && active()
+          && nd().keys().hasOnly(['uid', 'text', 'createdAt']) && nd().uid == request.auth.uid
+          && nd().text is string && nd().text.size() >= 1 && nd().text.size() <= 200 && nd().createdAt == request.time;
+        allow delete: if signedIn() && (W().hostId == request.auth.uid || W().expiresAt <= request.time || !exists(/databases/$(database)/documents/watch/$(sid)));
+      }
+    }
+
+    match /usernames/{name} {
+      allow read: if true;
+      allow create: if signedIn() && nd().keys().hasOnly(['uid']) && nd().uid == request.auth.uid
+        && getAfter(userPath(request.auth.uid)).data.usernameLower == name;
+      allow delete: if signedIn() && od().uid == request.auth.uid
+        && (!existsAfter(userPath(request.auth.uid))
+          // changing my username: the old name is released in the same write
+          || getAfter(userPath(request.auth.uid)).data.usernameLower != name)
+        // a name still held by an account that no longer exists can be freed by anyone signed in
+        || (signedIn() && !exists(userPath(od().uid)));
+    }
+
+    // ---------------- videos ----------------
+    match /videos/{vid} {
+      // an admin's audience change: a Circle the OWNER is in; otherwise no Circle; an expiry date only stays on a Circle post
+      function adminAudienceOk() {
+        return (nd().privacy == 'circle'
+            ? (nd().circleId is string && exists(memberPath(nd().circleId, od().ownerId)))
+            : nd().get('circleId', null) == null)
+          && (!('expiresAt' in nd()) || (nd().privacy == 'circle' && nd().expiresAt == od().get('expiresAt', null)));
+      }
+      function likeLike(field, sub) {
+        return onlyChanged([field])
+          && ((nd()[field] == od()[field] + 1
+                && !exists(/databases/$(database)/documents/videos/$(vid)/$(sub)/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/videos/$(vid)/$(sub)/$(request.auth.uid)))
+            || (nd()[field] == od()[field] - 1
+                && exists(/databases/$(database)/documents/videos/$(vid)/$(sub)/$(request.auth.uid))
+                && !existsAfter(/databases/$(database)/documents/videos/$(vid)/$(sub)/$(request.auth.uid))));
+      }
+      function watchPath() { return /databases/$(database)/documents/users/$(request.auth.uid)/watch/$(vid); }
+
+      function repostPath() { return /databases/$(database)/documents/videos/$(vid)/reposts/$(request.auth.uid); }
+      allow get: if visibleVideo(od()) || isAdmin();
+      // (lists can't compare each post's own expiry time; the app leaves expired posts out and clears them)
+      allow list: if canSeeVideo(od()) || isAdmin();
+      allow create: if active() && verified()
+        && nd().keys().hasOnly(['ownerId', 'caption', 'category', 'soundTitle', 'soundId', 'publicId', 'format', 'duration', 'width', 'height', 'coverOffset',
+            'privacy', 'hidden', 'allowComments', 'allowRemix', 'remixOf', 'remixType', 'views', 'completions', 'likes', 'comments',
+            'favorites', 'shares', 'createdAt', 'hashtags', 'keywords', 'storage', 'circleId', 'hideLikes', 'reposts', 'projectId', 'roomId', 'expiresAt',
+            'kind', 'photos', 'small'])
+        // 'small': the phone-sized copy is not made yet (set true by the owner's app once Cloudinary has it)
+        && (!('small' in nd()) || nd().small == false)
+        && (!('expiresAt' in nd()) || (nd().privacy == 'circle' && nd().expiresAt is timestamp
+            && nd().expiresAt > request.time && nd().expiresAt <= request.time + duration.value(32, 'd')))
+        && nd().keys().hasAll(['ownerId', 'caption', 'publicId', 'privacy', 'hidden', 'likes', 'comments', 'favorites', 'shares', 'views', 'completions', 'createdAt'])
+        && nd().ownerId == request.auth.uid
+        && nd().caption is string && nd().caption.size() <= 2200
+        && nd().category in ['comedy', 'music', 'dance', 'food', 'sports', 'travel', 'gaming', 'tech', 'art', 'pets', 'other']
+        && nd().hidden == false
+        // Public videos are on Cloudinary (in the owner's own folder); everything else keeps its media in vmedia/{vid}.
+        // Photo posts (kind 'photo'): 1-10 pictures - Cloudinary ids in the owner's photos folder, or a count of
+        // pictures held in vmedia/{vid}.
+        && nd().get('kind', 'video') in ['video', 'photo']
+        && ((nd().get('storage', 'cloudinary') == 'cloudinary' && nd().privacy == 'public'
+              && ((nd().get('kind', 'video') == 'video' && !('photos' in nd())
+                  && nd().publicId is string && nd().publicId.matches(mediaFolder('videos') + '/[A-Za-z0-9_-]{6,80}'))
+                || (nd().kind == 'photo' && nd().publicId == null && nd().photos is list && nd().photos.size() >= 1 && nd().photos.size() <= 10
+                  && nd().photos.join(',').matches(mediaFolder('photos') + '/[A-Za-z0-9_-]{6,80}(,' + mediaFolder('photos') + '/[A-Za-z0-9_-]{6,80}){0,9}'))))
+          || (nd().get('storage', '') == 'fs' && nd().privacy in ['followers', 'circle', 'private'] && nd().publicId == null
+              && get(vmediaPath(vid)).data.ownerId == request.auth.uid
+              && (nd().get('kind', 'video') == 'video'
+                ? (!('photos' in nd()) && get(vmediaPath(vid)).data.mime in ['video/mp4', 'video/webm'])
+                : (get(vmediaPath(vid)).data.mime == 'image/jpeg' && nd().photos is int && nd().photos == get(vmediaPath(vid)).data.chunks))))
+        && (nd().privacy == 'circle' ? (nd().circleId is string && isMember(nd().circleId)) : nd().get('circleId', null) == null)
+        && nd().get('hideLikes', false) is bool && nd().get('reposts', 0) == 0
+        // a Play Together compilation: only by the host, after EVERY contributor approved the current
+        // revision, and only to the audience that revision named
+        && (nd().get('roomId', null) == null
+          || (get(roomPath(nd().roomId)).data.hostId == request.auth.uid && get(roomPath(nd().roomId)).data.status == 'completed'
+            && (nd().privacy == 'private'
+              || (get(roomPath(nd().roomId)).data.compilation.rev > 0
+                && get(roomPath(nd().roomId)).data.consent.keys().hasAll(get(roomPath(nd().roomId)).data.submitters.keys())
+                && ((get(roomPath(nd().roomId)).data.compilation.audience == 'public' && nd().privacy == 'public')
+                  || (get(roomPath(nd().roomId)).data.compilation.audience == 'followers' && nd().privacy == 'followers')
+                  || (get(roomPath(nd().roomId)).data.compilation.audience == 'circle' && nd().privacy == 'circle'
+                    && nd().circleId == get(roomPath(nd().roomId)).data.circleId))))))
+        // a video made from a shared memory: same Circle or Only me, or anywhere once every contributor agreed
+        && (nd().get('projectId', null) == null
+          || (get(projPath(nd().projectId)).data.ownerId == request.auth.uid
+            && (nd().privacy == 'private'
+              || (nd().privacy == 'circle' && nd().circleId == get(projPath(nd().projectId)).data.circleId)
+              || get(projPath(nd().projectId)).data.shared == true)))
+        && (nd().get('kind', 'video') == 'photo' ? (nd().format == 'jpg' && nd().get('soundId', null) == null && nd().get('remixType', null) == null)
+            : nd().format in ['mp4', 'webm', 'mov'])
+        && nd().duration is number && nd().duration > 0 && nd().duration <= 180
+        && nd().width is int && nd().height is int && nd().coverOffset is number && nd().coverOffset >= 0
+        && nd().likes == 0 && nd().comments == 0 && nd().favorites == 0 && nd().shares == 0 && nd().views == 0 && nd().completions == 0
+        && nd().createdAt == request.time
+        && nd().hashtags is list && nd().hashtags.size() <= 30 && nd().keywords is list && nd().keywords.size() <= 60
+        && nd().soundTitle is string && nd().soundTitle.size() <= 100
+        && (nd().soundId == null || nd().soundId is string)
+        && nd().allowComments is bool && nd().allowRemix is bool
+        && (nd().remixType == null || (nd().remixType in ['duet', 'stitch'] && nd().privacy != 'circle'
+            && get(videoPath(nd().remixOf)).data.privacy == 'public' && get(videoPath(nd().remixOf)).data.hidden == false
+            && (get(videoPath(nd().remixOf)).data.allowRemix == true || get(videoPath(nd().remixOf)).data.ownerId == request.auth.uid)))
+        && postQuotaOk();
+      allow update: if
+        (signedIn() && od().ownerId == request.auth.uid && active() && onlyChanged(['caption', 'privacy', 'allowComments', 'allowRemix', 'hashtags', 'keywords', 'hideLikes', 'circleId', 'expiresAt'])
+          && nd().caption is string && nd().caption.size() <= 2200
+          // in place: Cloudinary files are Public / Only me; Firestore-held media is Fans / Circle / Only me
+          // (moving between the two is the branches below)
+          && (od().get('storage', 'cloudinary') == 'cloudinary' ? nd().privacy in ['public', 'private']
+              : nd().privacy in ['followers', 'circle', 'private'])
+          && audienceOk()
+          && nd().get('hideLikes', false) is bool
+          && nd().allowComments is bool && nd().allowRemix is bool
+          && nd().hashtags is list && nd().hashtags.size() <= 30 && nd().keywords is list && nd().keywords.size() <= 60)
+        // moving a post's file: Public (Cloudinary) -> Fans / Circle / Only me (Firestore, same id) ...
+        || (signedIn() && od().ownerId == request.auth.uid && active() && verified()
+          && onlyChanged(['storage', 'publicId', 'privacy', 'circleId', 'photos', 'format', 'small', 'expiresAt'])
+          && od().get('storage', 'cloudinary') == 'cloudinary' && nd().storage == 'fs' && nd().publicId == null
+          && nd().privacy in ['followers', 'circle', 'private'] && audienceOk() && !('small' in nd())
+          && get(vmediaPath(vid)).data.ownerId == request.auth.uid
+          && (nd().get('kind', 'video') == 'video'
+            ? (get(vmediaPath(vid)).data.mime in ['video/mp4', 'video/webm'] && nd().format in ['mp4', 'webm'])
+            : (get(vmediaPath(vid)).data.mime == 'image/jpeg' && nd().photos is int && nd().photos == get(vmediaPath(vid)).data.chunks)))
+        // ... and Fans / Circle / Only me (Firestore) -> Public (a new Cloudinary upload in my folder)
+        || (signedIn() && od().ownerId == request.auth.uid && active() && verified()
+          && onlyChanged(['storage', 'publicId', 'privacy', 'circleId', 'photos', 'format', 'small', 'expiresAt'])
+          && od().get('storage', '') == 'fs' && nd().storage == 'cloudinary' && nd().privacy == 'public' && audienceOk()
+          && (nd().get('kind', 'video') == 'video'
+            ? (nd().publicId is string && nd().publicId.matches(mediaFolder('videos') + '/[A-Za-z0-9_-]{6,80}') && nd().format in ['mp4', 'webm', 'mov'] && nd().small == false)
+            : (nd().publicId == null && nd().photos is list && nd().photos.size() >= 1 && nd().photos.size() <= 10
+              && nd().photos.join(',').matches(mediaFolder('photos') + '/[A-Za-z0-9_-]{6,80}(,' + mediaFolder('photos') + '/[A-Za-z0-9_-]{6,80}){0,9}'))))
+        // the owner edits the pictures of a photo post again: new pictures, same post (not for posts made with others)
+        || (signedIn() && od().ownerId == request.auth.uid && active() && verified() && od().get('kind', 'video') == 'photo'
+          && od().get('roomId', null) == null && od().get('projectId', null) == null
+          && onlyChanged(['photos', 'width', 'height']) && nd().width is int && nd().height is int
+          && (od().get('storage', 'cloudinary') == 'cloudinary'
+            ? (nd().photos is list && nd().photos.size() >= 1 && nd().photos.size() <= 10
+              && nd().photos.join(',').matches(mediaFolder('photos') + '/[A-Za-z0-9_-]{6,80}(,' + mediaFolder('photos') + '/[A-Za-z0-9_-]{6,80}){0,9}'))
+            : (get(vmediaPath(vid)).data.ownerId == request.auth.uid && get(vmediaPath(vid)).data.mime == 'image/jpeg'
+              && nd().photos is int && nd().photos == get(vmediaPath(vid)).data.chunks)))
+        // the owner edits the video itself again (filters, text, music...): a new file, same post (not for posts made with others)
+        || (signedIn() && od().ownerId == request.auth.uid && active() && verified() && od().get('kind', 'video') == 'video'
+          && od().get('roomId', null) == null && od().get('projectId', null) == null
+          && onlyChanged(['publicId', 'format', 'duration', 'width', 'height', 'small', 'coverOffset'])
+          && nd().duration is number && nd().duration > 0 && nd().duration <= 180 && nd().width is int && nd().height is int
+          && nd().coverOffset is number && nd().coverOffset >= 0
+          && (od().get('storage', 'cloudinary') == 'cloudinary'
+            ? (nd().publicId is string && nd().publicId.matches(mediaFolder('videos') + '/[A-Za-z0-9_-]{6,80}') && nd().format in ['mp4', 'webm', 'mov'] && nd().small == false)
+            : (nd().publicId == null && get(vmediaPath(vid)).data.ownerId == request.auth.uid
+              && ((nd().format == 'mp4' && get(vmediaPath(vid)).data.mime == 'video/mp4') || (nd().format == 'webm' && get(vmediaPath(vid)).data.mime == 'video/webm')))))
+        || (isAdmin() && onlyChanged(['hidden', 'flags', 'autoHidden']) && nd().hidden is bool
+            && nd().get('flags', 0) is int && nd().get('autoHidden', false) is bool)
+        // An admin sets who can watch ANY post: Public, Fans, Circle (one the owner is in) or Only me.
+        // In place when the file can stay; otherwise the file is moved, and stays the owner's.
+        || (isAdmin() && onlyChanged(['privacy', 'circleId', 'expiresAt']) && adminAudienceOk()
+            && (od().get('storage', 'cloudinary') == 'cloudinary' ? nd().privacy in ['public', 'private']
+                : nd().privacy in ['followers', 'circle', 'private']))
+        || (isAdmin() && verified()
+          && onlyChanged(['storage', 'publicId', 'privacy', 'circleId', 'photos', 'format', 'small', 'expiresAt'])
+          && od().get('storage', 'cloudinary') == 'cloudinary' && nd().storage == 'fs' && nd().publicId == null
+          && nd().privacy in ['followers', 'circle', 'private'] && adminAudienceOk() && !('small' in nd())
+          && get(vmediaPath(vid)).data.ownerId == od().ownerId
+          && (nd().get('kind', 'video') == 'video'
+            ? (get(vmediaPath(vid)).data.mime in ['video/mp4', 'video/webm'] && nd().format in ['mp4', 'webm'])
+            : (get(vmediaPath(vid)).data.mime == 'image/jpeg' && nd().photos is int && nd().photos == get(vmediaPath(vid)).data.chunks)))
+        || (isAdmin() && verified()
+          && onlyChanged(['storage', 'publicId', 'privacy', 'circleId', 'photos', 'format', 'small', 'expiresAt'])
+          && od().get('storage', '') == 'fs' && nd().storage == 'cloudinary' && nd().privacy == 'public' && adminAudienceOk()
+          && (nd().get('kind', 'video') == 'video'
+            ? (nd().publicId is string && nd().publicId.matches(mediaFolderOf('videos', od().ownerId) + '/[A-Za-z0-9_-]{6,80}') && nd().format in ['mp4', 'webm', 'mov'] && nd().small == false)
+            : (nd().publicId == null && nd().photos is list && nd().photos.size() >= 1 && nd().photos.size() <= 10
+              && nd().photos.join(',').matches(mediaFolderOf('photos', od().ownerId) + '/[A-Za-z0-9_-]{6,80}(,' + mediaFolderOf('photos', od().ownerId) + '/[A-Za-z0-9_-]{6,80}){0,9}'))))
+        // Community safety: each person may flag a post once (sexual content, violence: 1 point; child safety: 2).
+        // At 3 points it is hidden straight away, until an admin restores or removes it.
+        || (active() && od().ownerId != request.auth.uid && onlyChanged(['flags', 'hidden', 'autoHidden'])
+            && !exists(flagPath()) && existsAfter(flagPath())
+            && nd().flags == od().get('flags', 0) + (getAfter(flagPath()).data.reason == 'minor_safety' ? 2 : 1)
+            && (nd().flags >= 3
+              ? (nd().hidden == true && nd().autoHidden == (od().hidden == false || od().get('autoHidden', false) == true))
+              : (nd().hidden == od().hidden && nd().get('autoHidden', false) == od().get('autoHidden', false))))
+        || (signedIn() && od().ownerId == request.auth.uid && onlyChanged(['small']) && nd().small == true)
+        || (active() && likeLike('likes', 'likes'))
+        || (active() && likeLike('favorites', 'favorites'))
+        // reposts: public videos only (never Circle / private content)
+        || (active() && onlyChanged(['reposts'])
+            && ((nd().reposts == od().get('reposts', 0) + 1 && od().privacy == 'public' && od().hidden == false
+                  && !exists(repostPath()) && existsAfter(repostPath()))
+              || (nd().reposts == od().get('reposts', 0) - 1 && exists(repostPath()) && !existsAfter(repostPath()))))
+        || (active() && onlyChanged(['shares']) && nd().shares == od().shares + 1
+            && !exists(/databases/$(database)/documents/videos/$(vid)/shares/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/videos/$(vid)/shares/$(request.auth.uid)))
+        // one counted view per person per 10 seconds, stamped in users/{me}/watch/{vid}
+        || (signedIn() && onlyChanged(['views', 'completions']) && nd().views == od().views + 1
+            && (nd().completions == od().completions || nd().completions == od().completions + 1)
+            && getAfter(watchPath()).data.lastAt == request.time
+            && (!exists(watchPath()) || get(watchPath()).data.lastAt < request.time - duration.value(10, 's')))
+        // comment counter moves with the comment named in lastCommentId
+        || (signedIn() && onlyChanged(['comments', 'lastCommentId'])
+            && ((nd().comments == od().comments + 1 && !exists(commentPath(nd().lastCommentId)) && existsAfter(commentPath(nd().lastCommentId))
+                  && getAfter(commentPath(nd().lastCommentId)).data.videoId == vid)
+              || (nd().comments == od().comments - 1 && get(commentPath(nd().lastCommentId)).data.deleted == false
+                  && getAfter(commentPath(nd().lastCommentId)).data.deleted == true && get(commentPath(nd().lastCommentId)).data.videoId == vid)));
+      allow delete: if (active() && od().ownerId == request.auth.uid) || isAdmin() || (expiredCirclePost(od()) && od().hidden == false);
+
+      match /reposts/{u} {
+        allow read: if true; // reposts are public, like follows
+        allow create: if active() && request.auth.uid == u
+          && nd().keys().hasOnly(['uid', 'videoId', 'createdAt']) && nd().uid == u && nd().videoId == vid && nd().createdAt == request.time
+          && get(videoPath(vid)).data.privacy == 'public' && get(videoPath(vid)).data.hidden == false
+          && get(videoPath(vid)).data.ownerId != u && !exists(blockPath(get(videoPath(vid)).data.ownerId, u))
+          && getAfter(videoPath(vid)).data.reposts == get(videoPath(vid)).data.get('reposts', 0) + 1;
+        allow delete: if signedIn() && request.auth.uid == u
+          && (!existsAfter(videoPath(vid)) || getAfter(videoPath(vid)).data.reposts == get(videoPath(vid)).data.get('reposts', 0) - 1
+            || get(videoPath(vid)).data.hidden == true);
+      }
+      // Interactive story points: extra photos, captions, voice notes or related videos at moments in the
+      // video. They are readable exactly by whoever can see the video (never more widely).
+      match /points/{ptid} {
+        function V() { return get(videoPath(vid)).data; }
+        function PT() { return get(/databases/$(database)/documents/videos/$(vid)/points/$(ptid)).data; }
+        allow get, list: if canSeeVideo(V()) || isAdmin();
+        allow create: if active() && V().ownerId == request.auth.uid
+          && nd().keys().hasOnly(['t', 'x', 'y', 'kind', 'caption', 'relatedVideoId', 'mime', 'bytes', 'chunks', 'complete', 'createdAt'])
+          && nd().t is number && nd().t >= 0 && nd().t <= V().duration + 1
+          && nd().x is number && nd().x >= 0 && nd().x <= 100 && nd().y is number && nd().y >= 0 && nd().y <= 100
+          && nd().kind in ['photo', 'caption', 'voice', 'video'] && nd().caption is string && nd().caption.size() <= 300
+          && (nd().kind in ['photo', 'voice']
+            ? (nd().mime in ['image/jpeg', 'image/png', 'image/webp', 'audio/webm', 'audio/ogg', 'audio/mp4'] && nd().bytes is int && nd().bytes > 0
+              && nd().bytes <= 3145728 && nd().chunks is int && nd().chunks >= 1 && nd().chunks <= 4 && nd().complete == false)
+            : (nd().mime == null && nd().bytes == 0 && nd().chunks == 0 && nd().complete == true))
+          && (nd().kind == 'video' ? nd().relatedVideoId is string : nd().relatedVideoId == null)
+          && nd().createdAt == request.time && rateOk('lastContrib', 3);
+        allow update: if signedIn() && V().ownerId == request.auth.uid
+          && ((onlyChanged(['complete']) && od().complete == false && nd().complete == true)
+            || (onlyChanged(['caption', 't', 'x', 'y']) && nd().caption is string && nd().caption.size() <= 300 && nd().t is number
+              && nd().x is number && nd().y is number));
+        allow delete: if signedIn() && (V().ownerId == request.auth.uid || isAdmin()) || (signedIn() && !exists(videoPath(vid)));
+        match /chunks/{i} {
+          allow get: if canSeeVideo(get(videoPath(vid)).data) || isAdmin();
+          allow create: if signedIn() && V().ownerId == request.auth.uid && PT().complete == false
+            && nd().keys().hasOnly(['d']) && nd().d is bytes && nd().d.size() > 0 && nd().d.size() <= 900000
+            && i.matches('[0-9]') && int(i) < PT().chunks;
+          allow delete: if signedIn() && (V().ownerId == request.auth.uid || isAdmin()) || (signedIn() && !exists(videoPath(vid)));
+        }
+      }
+      // Voice Reply (Circle videos only): a short voice note (≤15 s, ≤300 KB) seen by the Circle's members.
+      match /voices/{rid} {
+        function VD() { return get(videoPath(vid)).data; }
+        allow get, list: if VD().privacy == 'circle' && canSeeVideo(VD());
+        allow create: if active() && VD().privacy == 'circle' && canSeeVideo(VD()) && notExpired(VD())
+          && nd().keys().hasOnly(['uid', 'audio', 'mime', 'duration', 'createdAt'])
+          && nd().uid == request.auth.uid && nd().createdAt == request.time
+          && nd().audio is bytes && nd().audio.size() > 0 && nd().audio.size() <= 300000
+          && nd().mime in ['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/aac']
+          && nd().duration is number && nd().duration > 0 && nd().duration <= 16
+          && rateOk('lastVoice', 5);
+        allow delete: if signedIn() && (od().uid == request.auth.uid || VD().ownerId == request.auth.uid || !exists(videoPath(vid)));
+      }
+      // Who's in it (Circle videos only): Circle members tagged in the video. The poster tags anyone in the
+      // Circle; any member can tag themselves. The poster, the tagger or the tagged person can remove a tag.
+      match /tags/{u} {
+        function VD() { return get(videoPath(vid)).data; }
+        allow get, list: if VD().privacy == 'circle' && canSeeVideo(VD());
+        allow create: if active() && VD().privacy == 'circle' && canSeeVideo(VD())
+          && nd().keys().hasOnly(['uid', 'by', 'videoId', 'circleId', 'createdAt'])
+          && nd().uid == u && nd().by == request.auth.uid && nd().videoId == vid && nd().circleId == VD().circleId
+          && nd().createdAt == request.time
+          && exists(memberPath(VD().circleId, u))
+          && (VD().ownerId == request.auth.uid || u == request.auth.uid);
+        allow delete: if signedIn() && (u == request.auth.uid || od().by == request.auth.uid || !exists(videoPath(vid)) || VD().ownerId == request.auth.uid);
+      }
+      // quick emoji reactions: one per person per video, visible to whoever can see the video
+      match /reactions/{u} {
+        allow get, list: if canSeeVideo(get(videoPath(vid)).data) || isAdmin();
+        allow create, update: if active() && request.auth.uid == u
+          && nd().keys().hasOnly(['emoji', 'createdAt']) && nd().emoji in ['love', 'haha', 'wow', 'sad', 'clap', 'fire']
+          && nd().createdAt == request.time
+          && canSeeVideo(get(videoPath(vid)).data) && !exists(blockPath(get(videoPath(vid)).data.ownerId, u));
+        allow delete: if signedIn() && request.auth.uid == u;
+      }
+
+      match /likes/{u} {
+        allow get: if signedIn() && request.auth.uid == u;
+        allow create: if active() && request.auth.uid == u
+          && nd().keys().hasOnly(['uid', 'videoId', 'createdAt']) && nd().uid == u && nd().videoId == vid && nd().createdAt == request.time
+          && canSeeVideo(get(videoPath(vid)).data) && !exists(blockPath(get(videoPath(vid)).data.ownerId, u))
+          && getAfter(videoPath(vid)).data.likes == get(videoPath(vid)).data.likes + 1;
+        allow delete: if signedIn() && request.auth.uid == u
+          && (!existsAfter(videoPath(vid)) || getAfter(videoPath(vid)).data.likes == get(videoPath(vid)).data.likes - 1
+            || get(videoPath(vid)).data.hidden == true); // a removed (hidden) video can't be updated by its viewers
+      }
+      match /favorites/{u} {
+        allow get: if signedIn() && request.auth.uid == u;
+        allow create: if active() && request.auth.uid == u
+          && nd().keys().hasOnly(['uid', 'videoId', 'createdAt']) && nd().uid == u && nd().videoId == vid && nd().createdAt == request.time
+          && canSeeVideo(get(videoPath(vid)).data)
+          && getAfter(videoPath(vid)).data.favorites == get(videoPath(vid)).data.favorites + 1;
+        allow delete: if signedIn() && request.auth.uid == u
+          && (!existsAfter(videoPath(vid)) || getAfter(videoPath(vid)).data.favorites == get(videoPath(vid)).data.favorites - 1
+            || get(videoPath(vid)).data.hidden == true); // a removed (hidden) video can't be updated by its viewers
+      }
+      function flagPath() { return /databases/$(database)/documents/videos/$(vid)/flags/$(request.auth.uid); }
+      match /flags/{u} {
+        allow get: if signedIn() && request.auth.uid == u;
+        allow list: if isAdmin();
+        allow create: if active() && request.auth.uid == u && nd().keys().hasOnly(['reason', 'createdAt'])
+          && nd().reason in ['sexual', 'violence', 'minor_safety'] && nd().createdAt == request.time
+          && get(videoPath(vid)).data.ownerId != u
+          && getAfter(videoPath(vid)).data.flags == get(videoPath(vid)).data.get('flags', 0) + (nd().reason == 'minor_safety' ? 2 : 1);
+      }
+      match /shares/{u} {
+        allow get: if signedIn() && request.auth.uid == u;
+        allow create: if active() && request.auth.uid == u && nd().keys().hasOnly(['createdAt']) && nd().createdAt == request.time
+          && getAfter(videoPath(vid)).data.shares == get(videoPath(vid)).data.shares + 1;
+      }
+    }
+    // "Liked" and "Saved" tabs: your own marks across all videos.
+    match /{path=**}/likes/{u} { allow list: if signedIn() && od().uid == request.auth.uid; }
+    match /{path=**}/favorites/{u} { allow list: if signedIn() && od().uid == request.auth.uid; }
+    match /{path=**}/reposts/{u} { allow list: if true; }
+
+    // ---------------- media of non-public videos (Firestore, max 10 MB, chunked) ----------------
+    // Written by the owner before the post exists; read with the same checks as the video itself.
+    match /vmedia/{vid} {
+      function header() { return get(vmediaPath(vid)).data; }
+      // my own post getting a new file under the same id: moved from Public, or its video edited again
+      function movingMine(v) { return get(videoPath(v)).data.ownerId == request.auth.uid; }
+      allow get: if (signedIn() && od().ownerId == request.auth.uid) || visibleVideo(get(videoPath(vid)).data) || isAdmin()
+        || expiredCirclePost(get(videoPath(vid)).data); // (only to clear it away)
+      allow create: if active() && verified()
+        && nd().keys().hasOnly(['ownerId', 'mime', 'bytes', 'chunks', 'coverBytes', 'createdAt'])
+        && (nd().ownerId == request.auth.uid || (isAdmin() && exists(videoPath(vid)) && nd().ownerId == get(videoPath(vid)).data.ownerId))
+        && nd().mime in ['video/mp4', 'video/webm', 'image/jpeg']
+        && (nd().mime != 'image/jpeg' || nd().chunks <= 10)
+        && nd().bytes is int && nd().bytes > 0 && nd().bytes <= 10485760
+        && nd().chunks is int && nd().chunks >= 1 && nd().chunks <= 12
+        && nd().coverBytes is int && nd().coverBytes >= 0 && nd().coverBytes <= 300000
+        && nd().createdAt == request.time && (!exists(videoPath(vid)) || movingMine(vid) || isAdmin())
+        && (rateOk('lastMedia', 20) || isAdmin());
+      allow delete: if (active() && od().ownerId == request.auth.uid) || isAdmin() || (expiredCirclePost(get(videoPath(vid)).data) && get(videoPath(vid)).data.hidden == false);
+      match /chunks/{i} {
+        allow get: if (signedIn() && header().ownerId == request.auth.uid) || visibleVideo(get(videoPath(vid)).data) || isAdmin();
+        allow create: if signedIn() && ((header().ownerId == request.auth.uid && (!exists(videoPath(vid)) || movingMine(vid)))
+            || (isAdmin() && exists(videoPath(vid)) && header().ownerId == get(videoPath(vid)).data.ownerId))
+          && nd().keys().hasOnly(['d']) && nd().d is bytes && nd().d.size() > 0 && nd().d.size() <= 900000
+          && (i == 'cover' || (i.matches('[0-9]{1,2}') && int(i) < header().chunks));
+        allow delete: if (active() && header().ownerId == request.auth.uid) || isAdmin() || (expiredCirclePost(get(videoPath(vid)).data) && get(videoPath(vid)).data.hidden == false);
+      }
+    }
+
+
+
+    // ---------------- Play Together: Video Relay, Continue the Story, Two Truths One Lie, Close-up Guess, Challenge & Vote ----------------
+    // (Act & Guess rooms made earlier keep working: 'guess' is a round mode like 'truths' and 'closeup')
+    function roundMode(a) { return a in ['guess', 'truths', 'closeup']; }
+    match /rooms/{rid} {
+      function clipAt(id) { return /databases/$(database)/documents/rooms/$(rid)/clips/$(id); }
+      function statusAfterTurn(n) { return n >= od().order.size() ? 'completed' : 'active'; }
+      allow get: if canSeeRoom(od()) || isAdmin();
+      allow list: if signedIn() && (od().hostId == request.auth.uid || request.auth.uid in od().invited);
+      allow create: if active() && verified()
+        && nd().keys().hasOnly(['activity', 'title', 'hostId', 'circleId', 'invited', 'members', 'maxPlayers', 'clipSeconds', 'turnHours',
+            'deadline', 'status', 'order', 'turn', 'turnStartedAt', 'skipped', 'submitters', 'round', 'roundEndsAt', 'roundClosed',
+            'prompts', 'storyPrompt', 'compilation', 'consent', 'createdAt', 'expiresAt'])
+        && (!('expiresAt' in nd()) || (nd().expiresAt is timestamp && nd().expiresAt > nd().deadline
+            && nd().expiresAt <= nd().deadline + duration.value(31, 'd')))
+        && nd().hostId == request.auth.uid && nd().activity in ['relay', 'story', 'truths', 'closeup', 'challenge']
+        && nd().title is string && nd().title.size() >= 1 && nd().title.size() <= 80
+        && nd().maxPlayers is int && nd().maxPlayers >= 2 && nd().maxPlayers <= 12
+        && nd().invited is list && nd().invited.size() >= 1 && nd().invited.size() <= nd().maxPlayers - 1 && !(request.auth.uid in nd().invited)
+        && nd().members is map && nd().members.size() == 0
+        && nd().clipSeconds is int && nd().clipSeconds >= 3 && nd().clipSeconds <= 30
+        && nd().turnHours is int && nd().turnHours >= 1 && nd().turnHours <= 168
+        && nd().deadline is timestamp && nd().deadline > request.time && nd().deadline <= request.time + duration.value(1209600, 's')
+        && nd().status == 'open' && nd().order.size() == 0 && nd().turn == 0 && nd().turnStartedAt == null && nd().skipped.size() == 0
+        && nd().submitters.size() == 0 && nd().round == 0 && nd().roundEndsAt == null && nd().roundClosed == false
+        && nd().prompts is list && nd().prompts.size() <= 60 && nd().storyPrompt is string && nd().storyPrompt.size() <= 300
+        && nd().compilation.rev == 0 && nd().consent.size() == 0 && nd().createdAt == request.time
+        && (nd().circleId == null || isMember(nd().circleId))
+        && rateOk('lastRoom', 10);
+      allow update: if
+        // an invited person accepts, declines or leaves (only their own entry)
+        (signedIn() && request.auth.uid in od().invited && onlyChanged(['members'])
+          && nd().members.diff(od().members).affectedKeys().hasOnly([request.auth.uid])
+          && ((nd().members[request.auth.uid] == 'accepted' && (od().status == 'open' || (od().status == 'active' && request.auth.uid in od().order)) && roomOk(od()))
+            || nd().members[request.auth.uid] in ['declined', 'left']))
+        // host starts: the order is the host first, then people from the invitation list
+        || (signedIn() && od().hostId == request.auth.uid && od().status == 'open' && nd().status == 'active'
+          && onlyChanged(['status', 'order', 'turn', 'turnStartedAt', 'round', 'roundEndsAt', 'roundClosed'])
+          && nd().order.size() >= 2 && nd().order.size() <= od().maxPlayers && nd().order[0] == od().hostId
+          && nd().order.hasOnly(od().invited.concat([od().hostId])) && nd().turn == 0 && nd().turnStartedAt == request.time
+          && nd().round == 0 && nd().roundClosed == false
+          && (roundMode(od().activity) ? (nd().roundEndsAt is timestamp && nd().roundEndsAt > request.time && nd().roundEndsAt <= request.time + duration.value(172800, 's')) : nd().roundEndsAt == null))
+        // the person whose turn it is: their clip becomes complete in the same write, then the turn moves on
+        || (signedIn() && od().activity in ['relay', 'story'] && od().status == 'active' && isPlayer(od())
+          && onlyChanged(['turn', 'turnStartedAt', 'submitters', 'status'])
+          && od().order[od().turn] == request.auth.uid && nd().turn == od().turn + 1 && nd().turnStartedAt == request.time
+          && getAfter(clipAt(string(od().turn))).data.complete == true && getAfter(clipAt(string(od().turn))).data.uid == request.auth.uid
+          && nd().submitters.diff(od().submitters).affectedKeys().hasOnly([request.auth.uid]) && nd().submitters[request.auth.uid] == true
+          && nd().status == statusAfterTurn(nd().turn))
+        // round modes: the clip of the person playing the round records them as a contributor
+        || (signedIn() && roundMode(od().activity) && od().status == 'active' && isPlayer(od()) && onlyChanged(['submitters'])
+          && od().order[od().round % od().order.size()] == request.auth.uid
+          && getAfter(clipAt('r' + string(od().round))).data.complete == true
+          && nd().submitters.diff(od().submitters).affectedKeys().hasOnly([request.auth.uid]) && nd().submitters[request.auth.uid] == true)
+        // Challenge & Vote: anyone taking part sends one clip before voting opens
+        || (signedIn() && od().activity == 'challenge' && od().status == 'active' && od().round == 0 && isPlayer(od()) && onlyChanged(['submitters'])
+          && request.auth.uid in od().order
+          && getAfter(clipAt('c_' + request.auth.uid)).data.complete == true
+          && nd().submitters.diff(od().submitters).affectedKeys().hasOnly([request.auth.uid]) && nd().submitters[request.auth.uid] == true)
+        // host skips an expired / missing turn (explicitly)
+        || (signedIn() && od().hostId == request.auth.uid && od().activity in ['relay', 'story'] && od().status == 'active'
+          && onlyChanged(['turn', 'turnStartedAt', 'skipped', 'status']) && nd().turn == od().turn + 1 && nd().turnStartedAt == request.time
+          && nd().skipped == od().skipped.concat([od().turn]) && nd().status == statusAfterTurn(nd().turn))
+        // Challenge & Vote: host opens voting (at least 2 clips in) / closes it (results shown)
+        || (signedIn() && od().hostId == request.auth.uid && od().activity == 'challenge' && od().status == 'active'
+          && ((od().round == 0 && onlyChanged(['round', 'roundEndsAt', 'roundClosed']) && nd().round == 1 && nd().roundClosed == false
+                && od().submitters.size() >= 2 && nd().roundEndsAt > request.time && nd().roundEndsAt <= request.time + duration.value(172800, 's'))
+            || (od().round == 1 && onlyChanged(['roundClosed']) && nd().roundClosed == true)))
+        // round modes: host closes the round (answer revealed) / starts the next one with the next player
+        || (signedIn() && od().hostId == request.auth.uid && roundMode(od().activity) && od().status == 'active'
+          && ((onlyChanged(['roundClosed']) && nd().roundClosed == true)
+            || (onlyChanged(['round', 'roundEndsAt', 'roundClosed']) && (od().roundClosed == true || request.time >= od().roundEndsAt)
+              && nd().round == od().round + 1 && nd().roundClosed == false
+              && nd().roundEndsAt > request.time && nd().roundEndsAt <= request.time + duration.value(172800, 's'))))
+        // host ends or cancels
+        || (signedIn() && od().hostId == request.auth.uid && onlyChanged(['status']) && od().status in ['open', 'active']
+          && nd().status in ['completed', 'cancelled'])
+        // host edits the room while it is open or playing: wording, limits, deadline and the people.
+        // People: removed ones lose their answer; once the game has started, new people join at the END of the
+        // order and nobody already in the order is removed (their turn is skipped instead).
+        || (signedIn() && od().hostId == request.auth.uid && od().status in ['open', 'active']
+          && onlyChanged(['title', 'prompts', 'storyPrompt', 'maxPlayers', 'clipSeconds', 'turnHours', 'deadline', 'invited', 'members', 'order'])
+          && nd().title is string && nd().title.size() >= 1 && nd().title.size() <= 80 && nd().prompts is list && nd().prompts.size() <= 60
+          && nd().storyPrompt is string && nd().storyPrompt.size() <= 300
+          && nd().maxPlayers is int && nd().maxPlayers >= 2 && nd().maxPlayers <= 12
+          && nd().clipSeconds is int && nd().clipSeconds >= 3 && nd().clipSeconds <= 30
+          && nd().turnHours is int && nd().turnHours >= 1 && nd().turnHours <= 168
+          && nd().deadline is timestamp && (nd().deadline == od().deadline
+            || (nd().deadline > request.time && nd().deadline <= request.time + duration.value(1209600, 's')))
+          && nd().invited is list && nd().invited.size() >= 1 && nd().invited.size() <= nd().maxPlayers - 1 && !(request.auth.uid in nd().invited)
+          && nd().members.diff(od().members).addedKeys().size() == 0 && nd().members.diff(od().members).changedKeys().size() == 0
+          && nd().members.diff(od().members).removedKeys().hasOnly(od().invited.removeAll(nd().invited))
+          && (od().status == 'open' ? nd().order == od().order
+            : (nd().order.size() >= od().order.size() && nd().order[0:od().order.size()] == od().order
+              && nd().order.size() <= nd().maxPlayers && nd().order.hasOnly(nd().invited.concat([od().hostId]))
+              && nd().invited.hasAll(od().order.removeAll([od().hostId])))))
+        // host proposes a compilation: a new revision; every earlier approval is dropped
+        || (signedIn() && od().hostId == request.auth.uid && od().status == 'completed' && onlyChanged(['compilation', 'consent'])
+          && nd().compilation.rev == od().compilation.rev + 1 && nd().consent.size() == 0
+          && nd().compilation.clips is list && nd().compilation.clips.size() >= 1 && nd().compilation.clips.size() <= 60
+          && nd().compilation.audience in ['room', 'circle', 'followers', 'public']
+          && (nd().compilation.audience != 'circle' || od().circleId != null))
+        // a contributor approves the CURRENT revision (or withdraws approval)
+        || (signedIn() && od().status == 'completed' && isPlayer(od()) && onlyChanged(['consent'])
+          && nd().consent.diff(od().consent).affectedKeys().hasOnly([request.auth.uid])
+          && (nd().consent.get(request.auth.uid, null) == null
+            || (od().compilation.rev > 0 && nd().consent[request.auth.uid] == od().compilation.rev)));
+      allow delete: if (signedIn() && od().hostId == request.auth.uid) || isAdmin();
+
+      match /clips/{cid} {
+        function R() { return get(roomPath(rid)).data; }
+        function CL() { return get(/databases/$(database)/documents/rooms/$(rid)/clips/$(cid)).data; }
+        allow get, list: if isPlayer(R()) || isAdmin();
+        allow create: if active() && verified() && isPlayer(R()) && R().status == 'active' && request.time < R().deadline
+          && nd().keys().hasOnly(['uid', 'mime', 'bytes', 'chunks', 'complete', 'createdAt', 'duration', 'turn'])
+          && nd().uid == request.auth.uid && nd().mime in ['video/webm', 'video/mp4']
+          && nd().bytes is int && nd().bytes > 0 && nd().bytes <= 4194304 && nd().chunks is int && nd().chunks >= 1 && nd().chunks <= 5
+          && nd().duration is number && nd().duration > 0 && nd().duration <= R().clipSeconds + 1
+          && nd().complete == false && nd().createdAt == request.time
+          && (R().activity in ['relay', 'story']
+            ? (cid == string(R().turn) && nd().turn == R().turn && R().order[R().turn] == request.auth.uid)
+            : R().activity == 'challenge'
+              ? (cid == 'c_' + request.auth.uid && R().round == 0 && request.auth.uid in R().order && nd().turn is int)
+              : (cid == 'r' + string(R().round) && nd().turn == R().round && R().roundClosed == false
+                && R().order[R().round % R().order.size()] == request.auth.uid))
+          && rateOk('lastContrib', 3);
+        // complete only together with the turn moving on (Relay / Story) or the contributor record (Act & Guess)
+        allow update: if signedIn() && od().uid == request.auth.uid && onlyChanged(['complete']) && od().complete == false && nd().complete == true
+          && (R().activity in ['relay', 'story'] ? getAfter(roomPath(rid)).data.turn == R().turn + 1
+            : getAfter(roomPath(rid)).data.submitters.get(request.auth.uid, false) == true);
+        // the author may always remove their own clip (failed upload, or deleting their account)
+        allow delete: if signedIn() && (od().uid == request.auth.uid
+          || R().hostId == request.auth.uid || isAdmin()) || (signedIn() && !exists(roomPath(rid)));
+        match /chunks/{i} {
+          allow get: if isPlayer(R()) || isAdmin();
+          allow create: if signedIn() && CL().uid == request.auth.uid && CL().complete == false
+            && nd().keys().hasOnly(['d']) && nd().d is bytes && nd().d.size() > 0 && nd().d.size() <= 900000
+            && i.matches('[0-9]') && int(i) < CL().chunks;
+          allow delete: if signedIn() && (!exists(clipAt(cid)) || CL().uid == request.auth.uid || R().hostId == request.auth.uid || isAdmin())
+            || (signedIn() && !exists(roomPath(rid)));
+        }
+      }
+      // Act & Guess: the prompt of a round. Only the actor can read it until the round closes.
+      match /secrets/{round} {
+        function R() { return get(roomPath(rid)).data; }
+        allow get: if isPlayer(R()) && (od().actorId == request.auth.uid || int(round) < R().round
+          || (int(round) == R().round && (R().roundClosed == true || request.time >= R().roundEndsAt)));
+        allow create, update: if isPlayer(R()) && roundMode(R().activity) && R().status == 'active' && round == string(R().round)
+          && R().roundClosed == false && R().order[R().round % R().order.size()] == request.auth.uid
+          && nd().keys().hasOnly(['actorId', 'prompt', 'createdAt']) && nd().actorId == request.auth.uid
+          && nd().prompt is string && nd().prompt.size() >= 1 && nd().prompt.size() <= 100 && nd().createdAt == request.time
+          && (R().activity != 'truths' || nd().prompt in ['1', '2', '3']);
+        allow delete: if signedIn() && (R().hostId == request.auth.uid) || (signedIn() && !exists(roomPath(rid)));
+      }
+      // Act & Guess: guesses stay private to their author until the round closes; the host marks them afterwards.
+      match /guesses/{gid} {
+        function R() { return get(roomPath(rid)).data; }
+        function closedRound(r) { return r < R().round || (r == R().round && (R().roundClosed == true || request.time >= R().roundEndsAt)); }
+        allow get, list: if isPlayer(R()) && (od().uid == request.auth.uid || closedRound(od().round));
+        allow create: if isPlayer(R()) && R().status == 'active' && !closedRound(R().round)
+          && gid == string(R().round) + '_' + request.auth.uid
+          && ((roundMode(R().activity) && R().order[R().round % R().order.size()] != request.auth.uid
+                && (R().activity != 'truths' || nd().text in ['1', '2', '3']))
+            // Challenge & Vote: one vote, for someone else's clip, once voting is open
+            || (R().activity == 'challenge' && R().round == 1 && nd().text != request.auth.uid && R().submitters.get(nd().text, false) == true))
+          && nd().keys().hasOnly(['uid', 'round', 'text', 'correct', 'createdAt']) && nd().uid == request.auth.uid
+          && nd().round == R().round && nd().text is string && nd().text.size() >= 1 && nd().text.size() <= 80
+          && nd().correct == null && nd().createdAt == request.time;
+        allow update: if (signedIn() && od().uid == request.auth.uid && onlyChanged(['text']) && !closedRound(od().round)
+            && nd().text is string && nd().text.size() >= 1 && nd().text.size() <= 80
+            && (R().activity != 'truths' || nd().text in ['1', '2', '3'])
+            && (R().activity != 'challenge' || (nd().text != request.auth.uid && R().submitters.get(nd().text, false) == true)))
+          || (signedIn() && R().hostId == request.auth.uid && onlyChanged(['correct']) && closedRound(od().round) && nd().correct is bool);
+        allow delete: if signedIn() && (R().hostId == request.auth.uid) || (signedIn() && !exists(roomPath(rid)));
+      }
+      // Watch Together: the host's player position; everyone in the room follows it.
+      match /watch/{doc} {
+        function R() { return get(roomPath(rid)).data; }
+        allow get: if isPlayer(R());
+        allow create, update: if signedIn() && R().hostId == request.auth.uid && doc == 'state'
+          && nd().keys().hasOnly(['playing', 'position', 'index', 'updatedAt']) && nd().playing is bool
+          && nd().position is number && nd().position >= 0 && nd().index is int && nd().index >= 0 && nd().updatedAt == request.time;
+        allow delete: if signedIn() && (R().hostId == request.auth.uid) || (signedIn() && !exists(roomPath(rid)));
+      }
+    }
+
+    // ---------------- Memories: shared projects inside a Circle ----------------
+    // group = Group Memories · collab = Collaborative Memory Video · photo = One Photo, Many Stories
+    // growing = Growing Memories · mosaic = Moment Mosaic · future = Questions for your future self (private)
+    match /projects/{pid} {
+      function myContrib() { return contribPath(pid, request.auth.uid); }
+      // A participant changes only their own state. Group/Mosaic: submitted = my response is complete,
+      // declined/pending = I have none; approved = I agree to sharing outside the Circle.
+      function participantState(n, o) {
+        return (od().type in ['group', 'mosaic'] && (
+            (n == 'submitted' && o == 'approved' && exists(myContrib()))
+            || (n == 'submitted' && isOpen(od()) && getAfter(myContrib()).data.complete == true)
+            || (n in ['declined', 'pending'] && isOpen(od()) && !existsAfter(myContrib()))
+            || (n == 'approved' && o in ['submitted', 'approved'] && exists(myContrib()))))
+          || (od().type == 'collab' && n in ['submitted', 'approved']);
+      }
+      allow get: if canSeeProject(od()) || isAdmin();
+      allow list: if canListProject(od()) || (signedIn() && od().ownerId == request.auth.uid);
+      allow create: if active() && verified()
+        && nd().keys().hasOnly(['type', 'ownerId', 'circleId', 'title', 'prompt', 'deadline', 'invited', 'everyone', 'status',
+            'revealed', 'finalized', 'shared', 'order', 'markers', 'revisitAt', 'createdAt'])
+        && nd().ownerId == request.auth.uid && nd().type in ['group', 'collab', 'photo', 'growing', 'mosaic', 'future']
+        && nd().title is string && nd().title.size() >= 1 && nd().title.size() <= 80
+        && nd().prompt is string && nd().prompt.size() <= 300
+        && nd().invited is list && nd().invited.size() <= 20 && nd().everyone is bool
+        && nd().status is map && nd().status.size() == 0 && nd().revealed == false && nd().finalized == false && nd().shared == false
+        && nd().order is list && nd().order.size() == 0 && nd().markers is map && nd().markers.size() == 0
+        && nd().createdAt == request.time
+        && (nd().type == 'future'
+          ? (nd().circleId == null && nd().invited.size() == 0 && nd().everyone == false && nd().revisitAt is timestamp)
+          : (nd().circleId is string && isMember(nd().circleId) && nd().revisitAt == null))
+        && (nd().type in ['group', 'mosaic']
+          ? (nd().deadline is timestamp && nd().deadline > request.time && nd().deadline <= request.time + duration.value(5184000, 's'))
+          : nd().deadline == null)
+        && (nd().type == 'group' ? (nd().everyone == false && nd().invited.size() >= 2) : true)
+        && rateOk('lastProject', 10);
+      allow update: if
+        // organiser edits - never the audience (Circle, invited people, deadline stay as created)
+        (signedIn() && od().ownerId == request.auth.uid && active() && onlyChanged(['title', 'prompt', 'order', 'markers', 'revisitAt'])
+          && nd().title is string && nd().title.size() >= 1 && nd().title.size() <= 80 && nd().prompt is string && nd().prompt.size() <= 300
+          && nd().order is list && nd().order.size() <= 200 && nd().markers is map && nd().markers.size() <= 20
+          && (od().type == 'future' ? nd().revisitAt is timestamp : nd().revisitAt == null))
+        // early reveal: only when every invited person has submitted or declined
+        || (signedIn() && od().ownerId == request.auth.uid && od().type == 'group' && onlyChanged(['revealed'])
+          && od().revealed == false && nd().revealed == true
+          && od().status.keys().hasAll(od().invited) && od().status.values().hasOnly(['submitted', 'declined', 'approved']))
+        // finalise once
+        || (signedIn() && od().ownerId == request.auth.uid && od().type in ['collab', 'mosaic', 'growing', 'photo']
+          && onlyChanged(['finalized']) && od().finalized == false && nd().finalized == true)
+        // sharing outside the Circle: every contributor must have approved
+        || (signedIn() && od().ownerId == request.auth.uid && od().type in ['group', 'collab', 'mosaic'] && onlyChanged(['shared'])
+          && od().shared == false && nd().shared == true && isRevealed(od())
+          && od().status.values().hasOnly(['approved', 'declined', 'pending']) && od().status.values().hasAny(['approved']))
+        // a participant's own state
+        || (canSeeProject(od()) && active() && onlyChanged(['status']) && nd().status is map
+          && nd().status.diff(od().status).affectedKeys().hasOnly([request.auth.uid])
+          && participantState(nd().status[request.auth.uid], od().status.get(request.auth.uid, 'pending')));
+      allow delete: if (signedIn() && od().ownerId == request.auth.uid) || isAdmin();
+
+      match /contribs/{cid} {
+        function P() { return get(projPath(pid)).data; }
+        function canReadContrib(c) {
+          return (signedIn() && c.uid == request.auth.uid) || isAdmin()
+            || (canSeeProject(P()) && (c.kind in ['topic', 'base'] || isRevealed(P())));
+        }
+        function typeOk(p) {
+          return (nd().kind in ['topic', 'base'] && p.ownerId == request.auth.uid && cid == nd().kind && nd().mime.matches('image/.*'))
+            || (p.type == 'group' && nd().kind == 'video' && cid == request.auth.uid && nd().get('duration', 0) <= 61)
+            || (p.type == 'mosaic' && nd().kind in ['video', 'photo'] && cid == request.auth.uid && nd().get('duration', 0) <= 61)
+            || (p.type == 'collab' && nd().kind in ['video', 'photo'] && cid != request.auth.uid
+              && getAfter(projPath(pid)).data.status.get(request.auth.uid, 'pending') in ['submitted', 'approved'])
+            || (p.type == 'photo' && nd().kind in ['audio', 'video'] && nd().marker is string && nd().marker in p.markers)
+            || (p.type == 'growing' && nd().kind in ['video', 'photo'] && nd().date is timestamp)
+            || (p.type == 'future' && nd().kind == 'answer' && p.ownerId == request.auth.uid);
+        }
+        allow get, list: if canReadContrib(od());
+        allow create: if active() && verified() && nd().uid == request.auth.uid && canSeeProject(P()) && isOpen(P())
+          && nd().keys().hasOnly(['uid', 'kind', 'caption', 'mime', 'bytes', 'chunks', 'complete', 'createdAt', 'date', 'marker', 'duration'])
+          && nd().kind in ['video', 'photo', 'audio', 'topic', 'base', 'answer']
+          && nd().caption is string && nd().caption.size() <= 300
+          && nd().mime in ['video/webm', 'video/mp4', 'image/jpeg', 'image/png', 'image/webp', 'audio/webm', 'audio/ogg', 'audio/mp4']
+          && nd().bytes is int && nd().bytes > 0 && nd().bytes <= 8388608 && nd().chunks is int && nd().chunks >= 1 && nd().chunks <= 10
+          && nd().complete == false && nd().createdAt == request.time
+          && !exists(blockPath(P().ownerId, request.auth.uid))
+          && typeOk(P()) && rateOk('lastContrib', 3);
+        allow update: if signedIn() && od().uid == request.auth.uid
+          && ((onlyChanged(['complete']) && od().complete == false && nd().complete == true)
+            || (onlyChanged(['caption', 'date']) && nd().caption is string && nd().caption.size() <= 300));
+        allow delete: if signedIn() && (
+          // withdraw / replace my own contribution while the project is open (Group/Mosaic: state goes back to pending in the same write)
+          (od().uid == request.auth.uid && (isOpen(P()) || P().type in ['photo', 'growing', 'future'])
+            && (P().type in ['group', 'mosaic'] ? getAfter(projPath(pid)).data.status.get(request.auth.uid, 'pending') in ['pending', 'declined'] : true))
+          // the organiser removes contributions (not in Group Memories / Mosaic, where answers belong to their authors)
+          || (P().ownerId == request.auth.uid && P().type in ['photo', 'growing', 'collab'] && P().finalized == false)
+          || isAdmin()
+          || !exists(projPath(pid)));   // clean-up after the project was deleted
+        match /chunks/{i} {
+          function C() { return get(contribPath(pid, cid)).data; }
+          allow get: if canReadContrib(C());
+          allow create: if signedIn() && C().uid == request.auth.uid && C().complete == false
+            && nd().keys().hasOnly(['d']) && nd().d is bytes && nd().d.size() > 0 && nd().d.size() <= 900000
+            && i.matches('[0-9]{1,2}') && int(i) < C().chunks;
+          allow delete: if signedIn() && (!exists(contribPath(pid, cid)) || C().uid == request.auth.uid || isAdmin());
+        }
+      }
+    }
+
+    // ---------------- Circles (Family, Close Friends, Projects) ----------------
+    match /circles/{cid} {
+      function mine() { return memberPath(cid, request.auth.uid); }
+      function isManager() { return signedIn() && exists(mine()) && get(mine()).data.role in ['owner', 'admin']; }
+      function isCircleOwner() { return signedIn() && get(circlePath(cid)).data.ownerId == request.auth.uid; }
+      function invitePath(i) { return /databases/$(database)/documents/circles/$(cid)/invites/$(i); }
+      function inviteOk(i) {
+        return get(invitePath(i)).data.revoked == false && get(invitePath(i)).data.expiresAt > request.time
+          && get(invitePath(i)).data.uses < get(invitePath(i)).data.maxUses;
+      }
+      function validCircle() {
+        return nd().name is string && nd().name.size() >= 1 && nd().name.size() <= 40
+          && nd().kind in ['family', 'friends', 'project', 'other']
+          && nd().description is string && nd().description.size() <= 200;
+      }
+      allow get: if isMember(cid) || isAdmin();
+      allow create: if active() && verified()
+        && nd().keys().hasOnly(['name', 'kind', 'description', 'ownerId', 'createdAt']) && validCircle()
+        && nd().ownerId == request.auth.uid && nd().createdAt == request.time
+        && getAfter(mine()).data.role == 'owner' && rateOk('lastCircle', 10);
+      allow update: if isManager() && active() && onlyChanged(['name', 'kind', 'description']) && validCircle();
+      allow delete: if signedIn() && od().ownerId == request.auth.uid;
+
+      match /members/{u} {
+        allow get, list: if isMember(cid) || isAdmin();
+        allow create: if signedIn() && request.auth.uid == u
+          && nd().keys().hasOnly(['uid', 'circleId', 'role', 'joinedAt', 'inviteId']) && nd().uid == u && nd().circleId == cid
+          && nd().joinedAt == request.time
+          && ((nd().role == 'owner' && nd().inviteId == null && !exists(circlePath(cid)) && getAfter(circlePath(cid)).data.ownerId == u)
+            || (nd().role == 'member' && active() && nd().inviteId is string && exists(circlePath(cid)) && inviteOk(nd().inviteId)
+              && !exists(/databases/$(database)/documents/circles/$(cid)/banned/$(u))
+              && getAfter(invitePath(nd().inviteId)).data.uses == get(invitePath(nd().inviteId)).data.uses + 1
+              && getAfter(invitePath(nd().inviteId)).data.lastJoiner == u));
+        // only the owner promotes/demotes
+        allow update: if isCircleOwner() && u != request.auth.uid && onlyChanged(['role']) && nd().role in ['admin', 'member'];
+        allow delete: if signedIn() && (
+          (request.auth.uid == u && od().role != 'owner')                                   // leave
+          || (u != request.auth.uid && isManager() && od().role == 'member')                // admins remove members
+          || (u != request.auth.uid && isCircleOwner())                                     // the owner removes anyone
+          || (request.auth.uid == u && od().role == 'owner' && !existsAfter(circlePath(cid)))); // deleting the circle
+      }
+      // People removed by the owner/admins cannot come back with an old link (until un-banned).
+      match /banned/{u} {
+        allow get, list: if isManager();
+        allow create: if isManager() && nd().keys().hasOnly(['by', 'createdAt']) && nd().by == request.auth.uid && nd().createdAt == request.time
+          && u != get(circlePath(cid)).data.ownerId;
+        allow delete: if isManager() || (signedIn() && !existsAfter(circlePath(cid)) && get(circlePath(cid)).data.ownerId == request.auth.uid);
+      }
+      // "Send to Circle": a member shares a Public video into the Circle with a short note.
+      // Only Public, visible videos (sending never makes anything more visible), seen by members only;
+      // one share per video per person; the sender or the Circle's managers can remove it.
+      match /shares/{sid} {
+        function sharedVideo() { return get(/databases/$(database)/documents/videos/$(nd().videoId)).data; }
+        allow get, list: if isMember(cid);
+        allow create: if active() && isMember(cid)
+          && nd().keys().hasOnly(['uid', 'videoId', 'note', 'createdAt'])
+          && nd().uid == request.auth.uid && nd().videoId is string && sid == nd().videoId + '_' + request.auth.uid
+          && nd().note is string && nd().note.size() <= 150 && nd().createdAt == request.time
+          && sharedVideo().privacy == 'public' && sharedVideo().hidden == false
+          && rateOk('lastShare', 3);
+        allow delete: if signedIn() && (od().uid == request.auth.uid || isManager()
+          || (!existsAfter(circlePath(cid)) && get(circlePath(cid)).data.ownerId == request.auth.uid));
+      }
+      // Invitation links: the random id is the secret; holding it lets you see the circle's name and join.
+      // It never gives access to any video by itself - only membership does.
+      match /invites/{iid} {
+        allow get: if signedIn();
+        allow list: if isManager();
+        allow create: if isManager() && active() && iid.size() >= 20
+          && nd().keys().hasOnly(['circleId', 'circleName', 'createdBy', 'expiresAt', 'maxUses', 'uses', 'revoked', 'createdAt', 'lastJoiner'])
+          && nd().circleId == cid && nd().circleName == get(circlePath(cid)).data.name && nd().createdBy == request.auth.uid
+          && nd().uses == 0 && nd().revoked == false && nd().lastJoiner == null && nd().createdAt == request.time
+          && nd().maxUses is int && nd().maxUses >= 1 && nd().maxUses <= 50
+          && nd().expiresAt is timestamp && nd().expiresAt > request.time && nd().expiresAt <= request.time + duration.value(2592000, 's')
+          && rateOk('lastInvite', 5);
+        allow update: if (isManager() && onlyChanged(['revoked']) && nd().revoked == true)
+          || (signedIn() && onlyChanged(['uses', 'lastJoiner']) && nd().uses == od().uses + 1 && nd().lastJoiner == request.auth.uid
+            && od().revoked == false && od().expiresAt > request.time && od().uses < od().maxUses
+            && !exists(memberPath(cid, request.auth.uid)) && existsAfter(memberPath(cid, request.auth.uid)));
+        allow delete: if isManager() || (signedIn() && !existsAfter(circlePath(cid)) && get(circlePath(cid)).data.ownerId == request.auth.uid);
+      }
+    }
+    // "My circles": my own membership records across circles.
+    match /{path=**}/members/{u} { allow list: if (signedIn() && od().uid == request.auth.uid) || isAdmin(); }
+
+    // ---------------- comments ----------------
+    match /comments/{cid} {
+      function parentPath() { return commentPath(nd().parentId); }
+      function video() { return get(videoPath(nd().videoId)).data; }
+      // comments inherit the video's audience
+      allow get, list: if (od().hidden == false && canSeeVideo(get(videoPath(od().videoId)).data))
+        || (signedIn() && od().uid == request.auth.uid) || isAdmin();
+      allow create: if active() && verified()
+        && nd().keys().hasOnly(['videoId', 'uid', 'parentId', 'body', 'likes', 'replies', 'deleted', 'hidden', 'createdAt'])
+        && nd().uid == request.auth.uid && nd().videoId is string
+        && nd().body is string && nd().body.size() > 0 && nd().body.size() <= 500
+        && nd().likes == 0 && nd().replies == 0 && nd().deleted == false && nd().hidden == false && nd().createdAt == request.time
+        && canSeeVideo(video()) && (video().allowComments == true || video().ownerId == request.auth.uid)
+        && !exists(blockPath(video().ownerId, request.auth.uid))
+        && getAfter(videoPath(nd().videoId)).data.comments == video().comments + 1
+        && getAfter(videoPath(nd().videoId)).data.lastCommentId == cid
+        && (nd().parentId == null
+          || (get(parentPath()).data.videoId == nd().videoId && get(parentPath()).data.parentId == null
+              && !exists(blockPath(get(parentPath()).data.uid, request.auth.uid))
+              && getAfter(parentPath()).data.replies == get(parentPath()).data.replies + 1
+              && getAfter(parentPath()).data.lastReplyId == cid))
+        && rateOk('lastComment', 3);
+      allow update: if
+        // delete (soft): by the author or the video owner; counters move in the same batch
+        (signedIn() && onlyChanged(['deleted', 'body']) && od().deleted == false && nd().deleted == true && nd().body == ''
+          && (od().uid == request.auth.uid || get(videoPath(od().videoId)).data.ownerId == request.auth.uid)
+          && getAfter(videoPath(od().videoId)).data.comments == get(videoPath(od().videoId)).data.comments - 1
+          && getAfter(videoPath(od().videoId)).data.lastCommentId == cid
+          && (od().parentId == null
+            || (getAfter(commentPath(od().parentId)).data.replies == get(commentPath(od().parentId)).data.replies - 1
+                && getAfter(commentPath(od().parentId)).data.lastReplyId == cid)))
+        // reply counter on a top-level comment
+        || (signedIn() && onlyChanged(['replies', 'lastReplyId'])
+          && ((nd().replies == od().replies + 1 && !exists(commentPath(nd().lastReplyId)) && existsAfter(commentPath(nd().lastReplyId))
+                && getAfter(commentPath(nd().lastReplyId)).data.parentId == cid)
+            || (nd().replies == od().replies - 1 && get(commentPath(nd().lastReplyId)).data.deleted == false
+                && getAfter(commentPath(nd().lastReplyId)).data.deleted == true && get(commentPath(nd().lastReplyId)).data.parentId == cid)))
+        // comment likes
+        || (active() && onlyChanged(['likes'])
+          && ((nd().likes == od().likes + 1 && !exists(/databases/$(database)/documents/comments/$(cid)/clikes/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/comments/$(cid)/clikes/$(request.auth.uid)))
+            || (nd().likes == od().likes - 1 && exists(/databases/$(database)/documents/comments/$(cid)/clikes/$(request.auth.uid))
+                && !existsAfter(/databases/$(database)/documents/comments/$(cid)/clikes/$(request.auth.uid)))))
+        || (isAdmin() && onlyChanged(['hidden']) && nd().hidden is bool);
+      allow delete: if false;
+
+      match /clikes/{u} {
+        allow get: if signedIn() && request.auth.uid == u;
+        allow create: if active() && request.auth.uid == u && nd().keys().hasOnly(['uid', 'createdAt']) && nd().uid == u && nd().createdAt == request.time
+          && getAfter(commentPath(cid)).data.likes == get(commentPath(cid)).data.likes + 1;
+        allow delete: if signedIn() && request.auth.uid == u
+          && getAfter(commentPath(cid)).data.likes == get(commentPath(cid)).data.likes - 1;
+      }
+    }
+
+    // ---------------- follows & blocks ----------------
+    match /follows/{fid} {
+      allow read: if true; // follower lists are public
+      allow create: if active()
+        && nd().keys().hasOnly(['follower', 'followee', 'createdAt'])
+        && nd().follower == request.auth.uid && nd().followee is string && nd().followee != request.auth.uid
+        && fid == request.auth.uid + '_' + nd().followee && nd().createdAt == request.time
+        && exists(userPath(nd().followee)) && !blockedEither(request.auth.uid, nd().followee)
+        && getAfter(userPath(nd().followee)).data.followers == get(userPath(nd().followee)).data.followers + 1
+        && getAfter(userPath(request.auth.uid)).data.following == get(userPath(request.auth.uid)).data.following + 1;
+      allow delete: if signedIn() && (od().follower == request.auth.uid || od().followee == request.auth.uid)
+        && (!existsAfter(userPath(od().followee)) || getAfter(userPath(od().followee)).data.followers == get(userPath(od().followee)).data.followers - 1)
+        && (!existsAfter(userPath(od().follower)) || getAfter(userPath(od().follower)).data.following == get(userPath(od().follower)).data.following - 1);
+    }
+    match /blocks/{bid} {
+      allow get: if signedIn() && request.auth.uid in bid.split('_');
+      allow list: if signedIn() && od().blocker == request.auth.uid;
+      allow create: if active() && nd().keys().hasOnly(['blocker', 'blocked', 'createdAt'])
+        && nd().blocker == request.auth.uid && nd().blocked is string && nd().blocked != request.auth.uid
+        && bid == request.auth.uid + '_' + nd().blocked && nd().createdAt == request.time;
+      allow delete: if signedIn() && od().blocker == request.auth.uid;
+    }
+
+    // ---------------- direct messages ----------------
+    match /conversations/{cid} {
+      function parts() { return cid.split('_'); }
+      function other() { return parts()[0] == request.auth.uid ? parts()[1] : parts()[0]; }
+      function convPath() { return /databases/$(database)/documents/conversations/$(cid); }
+      function prevUnread(u) { return resource == null ? 0 : od().unread.get(u, 0); }
+      function prevWrote(u) { return resource == null ? false : od().wrote.get(u, false); }
+      allow get: if signedIn() && request.auth.uid in parts();
+      allow list: if signedIn() && request.auth.uid in od().participants;
+      allow create, update: if active() && request.auth.uid in parts() && parts().size() == 2 && parts()[0] < parts()[1]
+        && nd().keys().hasOnly(['participants', 'lastMessageAt', 'last', 'unread', 'wrote'])
+        && nd().participants == parts()
+        && (
+          // sending: the message named in last.id is created in this batch
+          (nd().lastMessageAt == request.time && nd().last.senderId == request.auth.uid
+            && !exists(/databases/$(database)/documents/conversations/$(cid)/messages/$(nd().last.id))
+            && existsAfter(/databases/$(database)/documents/conversations/$(cid)/messages/$(nd().last.id))
+            && nd().unread.get(other(), 0) == prevUnread(other()) + 1
+            && nd().unread.get(request.auth.uid, 0) == prevUnread(request.auth.uid)
+            && nd().wrote.get(request.auth.uid, false) == true && nd().wrote.get(other(), false) == prevWrote(other()))
+          // reading: only my own unread count, back to zero
+          || (resource != null && onlyChanged(['unread']) && nd().unread.get(request.auth.uid, 0) == 0
+            && nd().unread.get(other(), 0) == prevUnread(other()))
+        );
+
+      match /messages/{mid} {
+        function canMessage() {
+          // the person receiving decides: Friends (default), only people they've chatted with, or no one
+          return !blockedEither(request.auth.uid, other()) && get(userPath(other())).data.suspended == false
+            && get(userPath(other())).data.get('dmPolicy', 'friends') != 'none'
+            && ((get(userPath(other())).data.get('dmPolicy', 'friends') == 'friends'
+                && exists(followPath(request.auth.uid, other())) && exists(followPath(other(), request.auth.uid)))
+              || (exists(convPath()) && get(convPath()).data.wrote.get(other(), false) == true));
+        }
+        allow read: if signedIn() && request.auth.uid in parts();
+        allow create: if active() && verified() && request.auth.uid in parts()
+          && nd().keys().hasOnly(['senderId', 'body', 'videoId', 'createdAt', 'readAt'])
+          && nd().senderId == request.auth.uid && nd().body is string && nd().body.size() <= 1000
+          && (nd().body.size() > 0 || nd().videoId is string) && (nd().videoId == null || nd().videoId is string)
+          && nd().createdAt == request.time && nd().readAt == null
+          && canMessage() && getAfter(convPath()).data.last.id == mid
+          && rateOk('lastMessage', 1);
+        allow update: if signedIn() && request.auth.uid in parts() && od().senderId != request.auth.uid
+          && onlyChanged(['readAt']) && nd().readAt == request.time;
+        allow delete: if signedIn() && od().senderId == request.auth.uid;
+      }
+    }
+
+    // ---------------- sounds, hashtags ----------------
+    match /sounds/{sid} {
+      allow read: if true;
+      // an uploaded sound (own music, or music that is free to use); only admins put sounds in "Free music"
+      allow create: if active() && 'kind' in nd() && nd().kind == 'upload'
+        && nd().keys().hasOnly(['ownerId', 'title', 'titleLower', 'artist', 'publicId', 'duration', 'createdAt', 'reusable', 'kind', 'license', 'library', 'moods'])
+        && (!('moods' in nd()) || moodsOk(nd().moods))
+        && nd().ownerId == request.auth.uid && nd().title is string && nd().title.size() >= 1 && nd().title.size() <= 100
+        && nd().titleLower == nd().title.lower() && nd().createdAt == request.time && nd().duration is number
+        && nd().artist is string && nd().artist.size() <= 80 && nd().reusable == true
+        && nd().license in ['own', 'royalty-free', 'cc0', 'cc-by', 'public-domain']
+        && nd().library is bool && (nd().library == false || isAdmin())
+        && nd().publicId is string && nd().publicId.matches('^((tiktik|tiotik)/)?(vemy|tiktik|tiotik)/sounds/' + request.auth.uid + '/[A-Za-z0-9_-]{6,80}$');
+      allow create: if active()
+        && nd().keys().hasOnly(['ownerId', 'title', 'titleLower', 'publicId', 'duration', 'sourceVideoId', 'createdAt', 'reusable'])
+        && (!('reusable' in nd()) || nd().reusable is bool)
+        && nd().ownerId == request.auth.uid && nd().title is string && nd().title.size() >= 1 && nd().title.size() <= 100
+        && nd().titleLower == nd().title.lower() && nd().createdAt == request.time && nd().duration is number
+        && getAfter(videoPath(nd().sourceVideoId)).data.ownerId == request.auth.uid
+        && getAfter(videoPath(nd().sourceVideoId)).data.publicId == nd().publicId
+        && getAfter(videoPath(nd().sourceVideoId)).data.soundId == sid;
+      // the owner or an admin sets the moods of an uploaded sound (shown as categories in Free music)
+      allow update: if ((signedIn() && od().ownerId == request.auth.uid) || isAdmin()) && od().get('kind', '') == 'upload'
+        && onlyChanged(['moods']) && moodsOk(nd().moods);
+      allow delete: if (signedIn() && od().ownerId == request.auth.uid) || isAdmin();
+    }
+    function moodsOk(m) { return m is list && m.size() <= 3 && m.hasOnly(['happy', 'chill', 'sad', 'epic', 'romantic', 'energetic', 'funny', 'calm', 'inspiring', 'dramatic', 'mysterious', 'scary', 'dreamy', 'cute', 'groovy', 'party', 'sport', 'travel', 'cinematic', 'lofi', 'acoustic', 'piano', 'classical', 'jazz', 'rock', 'electronic', 'hiphop', 'retro', 'traditional', 'nature', 'kids', 'birthday', 'wedding', 'raya', 'ramadan', 'merdeka', 'cny', 'deepavali', 'christmas', 'holiday']); }
+    match /hashtags/{name} {
+      allow read: if true;
+      allow create, update: if active() && nd().keys().hasOnly(['name', 'lastUsedAt']) && nd().name == name
+        && name.matches('[^/#\\s]{1,50}') && name == name.lower() && nd().lastUsedAt == request.time;
+    }
+
+    // ---------------- safety ----------------
+    match /reports/{rid} {
+      allow create: if active()
+        && nd().keys().hasOnly(['reporterId', 'targetType', 'targetId', 'targetUserId', 'reason', 'details', 'snapshot', 'status', 'createdAt'])
+        && nd().reporterId == request.auth.uid && nd().targetType in ['video', 'comment', 'user']
+        && rid == request.auth.uid + '_' + nd().targetType + '_' + nd().targetId
+        && nd().targetUserId is string && nd().targetUserId != request.auth.uid
+        && nd().reason in ['spam', 'harassment', 'hate', 'violence', 'sexual', 'minor_safety', 'self_harm', 'misinformation', 'intellectual_property', 'copyright', 'other']
+        // a copyright notice carries the owner's details and sworn statements, so it may be longer
+        && (nd().reason != 'copyright' || nd().targetType == 'video')
+        && nd().details is string && nd().details.size() <= (nd().reason == 'copyright' ? 1500 : 500) && nd().snapshot is string && nd().snapshot.size() <= 500
+        && nd().status == 'open' && nd().createdAt == request.time
+        && rateOk('lastReport', 10);
+      allow read: if isAdmin();
+      allow update: if isAdmin() && onlyChanged(['status', 'resolvedAt', 'resolvedBy'])
+        && nd().status in ['actioned', 'dismissed'] && nd().resolvedAt == request.time && nd().resolvedBy == request.auth.uid;
+    }
+    // Copyright counter notice: the uploader of a video removed for copyright says the removal was a mistake.
+    // One per person per video; only the admins and the uploader can read it; admins restore or reject it.
+    match /counterNotices/{cid} {
+      allow create: if active()
+        && nd().keys().hasOnly(['uid', 'videoId', 'name', 'statement', 'status', 'createdAt'])
+        && nd().uid == request.auth.uid && cid == request.auth.uid + '_' + nd().videoId
+        && get(videoPath(nd().videoId)).data.ownerId == request.auth.uid
+        && nd().name is string && nd().name.size() > 0 && nd().name.size() <= 100
+        && nd().statement is string && nd().statement.size() >= 20 && nd().statement.size() <= 1500
+        && nd().status == 'open' && nd().createdAt == request.time;
+      allow read: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow update: if isAdmin() && onlyChanged(['status', 'resolvedAt', 'resolvedBy'])
+        && nd().status in ['restored', 'rejected'] && nd().resolvedAt == request.time && nd().resolvedBy == request.auth.uid;
+    }
+    // uploads the phone's safety check stopped (for admins to spot accounts that keep trying)
+    match /blockedUploads/{id} {
+      allow read: if isAdmin();
+      allow delete: if isAdmin(); // the admin's "Unsure" list: taken off after an admin looked
+      allow create: if active() && nd().keys().hasOnly(['uid', 'kind', 'videoId', 'createdAt']) && nd().uid == request.auth.uid
+        && nd().kind in ['video', 'photo', 'avatar', 'check'] && nd().createdAt == request.time && rateOk('lastBlocked', 5)
+        // "check": my own post that the phone check was unsure about, for the admins to look at
+        && (nd().kind == 'check' ? (nd().videoId is string && get(videoPath(nd().videoId)).data.ownerId == request.auth.uid) : !('videoId' in nd()));
+    }
+    // announcements from the Vemy team, sent to everyone's Notifications (at most one a minute)
+    match /announcements/{id} {
+      allow read: if signedIn();
+      allow create: if isAdmin() && nd().keys().hasOnly(['text', 'adminId', 'adminUsername', 'createdAt', 'sent'])
+        && nd().adminId == request.auth.uid && nd().adminUsername is string && nd().createdAt == request.time
+        && nd().text is string && nd().text.size() >= 3 && nd().text.size() <= 500 && nd().sent == 0
+        && rateOk('lastAnnounce', 60);
+      allow update: if isAdmin() && onlyChanged(['sent']) && nd().sent is int && nd().sent >= 0;
+    }
+    match /moderationLog/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && nd().adminId == request.auth.uid && nd().createdAt == request.time;
+    }
+
+    // LIVE is switched off on the free plan.
+    match /liveStreams/{rest=**} { allow read, write: if false; }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}

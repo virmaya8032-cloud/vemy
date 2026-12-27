@@ -1,0 +1,15 @@
+node_modules/
+web-build/node_modules/
+.firebase/
+*-debug.log
+.env
+.env.*
+# local only: old copies, test output, internal notes, signing keys
+backups/
+test/artifacts/
+LAPORAN.md
+PELAN-PREMIUM.md
+*.jks
+*.keystore
+*.pem
+*service-account*.json

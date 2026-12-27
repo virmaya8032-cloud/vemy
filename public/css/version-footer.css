@@ -1,0 +1,3 @@
+/* Version appears only below copyright, in normal document flow. */
+.app-version-badge{display:none!important}
+.side-foot .version-footer{position:static;display:block;margin:2px 0 0;padding:0;border:0;background:none;box-shadow:none;backdrop-filter:none;font:inherit;font-size:11px;line-height:1.5;color:var(--muted);pointer-events:auto}

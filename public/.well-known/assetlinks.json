@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.kerjasempoi.vemy",
+      "sha256_cert_fingerprints": [
+        "D0:A5:6B:23:1A:CC:A4:9A:E4:19:D9:44:21:7F:A7:84:A7:13:60:15:11:21:D1:27:30:D6:84:4B:8B:27:2A:92"
+      ]
+    }
+  }
+]

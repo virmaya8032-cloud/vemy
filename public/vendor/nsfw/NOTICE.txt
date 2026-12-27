@@ -1,0 +1,4 @@
+On-device nudity check used by Vemy before an upload.
+- NSFWJS 4.3.0 (MIT licence, see LICENSE-nsfwjs.txt) - https://github.com/infinitered/nsfwjs
+  nsfwjs.min.js bundles TensorFlow.js (Apache License 2.0) - https://github.com/tensorflow/tfjs
+- Model: NSFWJS MobileNetV2 (model.json + group1-shard1of1.bin), from the NSFWJS project.

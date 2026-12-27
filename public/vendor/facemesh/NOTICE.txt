@@ -1,0 +1,4 @@
+MediaPipe Face Mesh (@mediapipe/face_mesh 0.4.1633559619), Apache License 2.0, Copyright Google LLC.
+https://github.com/google/mediapipe - https://www.apache.org/licenses/LICENSE-2.0
+Local change for Vemy: in the two *_wasm_bin.js files, createNamedFunction, craftInvokerFunction and __emval_get_method_caller build functions with closures instead of
+`new Function` (so the app's Content Security Policy does not need 'unsafe-eval'). Nothing else is changed.
